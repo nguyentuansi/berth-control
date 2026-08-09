@@ -25,6 +25,21 @@
         <div class="title">{t.title}</div>
         {#if t.description}<div class="desc">{t.description}</div>{/if}
       </div>
+      {#if t.action}
+        <button
+          class="action"
+          type="button"
+          onclick={async () => {
+            try {
+              await t.action!.onClick();
+            } finally {
+              dismiss(t.id);
+            }
+          }}
+        >
+          {t.action.label}
+        </button>
+      {/if}
       <button
         class="close"
         type="button"
@@ -112,4 +127,18 @@
     align-self: flex-start;
   }
   .close:hover { color: var(--b-text); background: var(--b-surface-2); }
+  .action {
+    align-self: center;
+    background: var(--b-surface-2);
+    border: 1px solid var(--b-border);
+    color: var(--b-text);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .action:hover { background: var(--b-surface); border-color: var(--b-text-3); }
+  .action:active { transform: translateY(1px); }
 </style>

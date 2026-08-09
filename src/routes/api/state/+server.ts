@@ -1,7 +1,7 @@
 import type { RequestHandler } from './$types.js';
 import { db, schema } from '$lib/server/db/index.js';
 import { eq } from 'drizzle-orm';
-import { listListeners, probeHealth, procOrigin, pidInfo } from '$lib/server/prober.js';
+import { listListeners, probeHealth, procOrigin, pidInfo, procCwd } from '$lib/server/prober.js';
 import { liveSnapshot, reapDead } from '$lib/server/supervisor.js';
 import { getServeStatus, mappingsByLocalPort } from '$lib/server/tailscale-serve.js';
 import { snapshotProcStats } from '$lib/server/proc-stats.js';
@@ -132,12 +132,14 @@ export async function _snapshot(): Promise<Snapshot> {
     // source of the inverse-bug: a `bun run dev` shell that's alive but
     // whose vite child died showed as up=true with green dot + Stop button
     // for hours, while logs clearly said the dev server exited. Listener
-    // presence is the only honest signal. The "managed but not serving"
-    // case is still reachable for the UI via `managedPid + !serving` —
-    // the dashboard uses that combo to show an amber warn dot and route
-    // the action button to Stop (so a stuck managed process can be torn
-    // down without needing a new Start that the supervisor would refuse).
-    const up = !!listener;
+    // presence is the only honest signal for port-bound apps.
+    //
+    // Exception: apps registered with port=null are declared stdio-only
+    // (MCP servers, CLI daemons, workers) — they have nothing to bind. For
+    // those the honest signal is "berth-control is supervising a live PID
+    // for this app". Without this branch, every stdio app would render as
+    // down on the dashboard even while working correctly.
+    const up = !!listener || (a.port == null && !!m?.pid);
     const tsMap = a.port ? tsByLocal.get(a.port) : undefined;
     const st: LiveStatus = {
       up,
@@ -175,14 +177,29 @@ export async function _snapshot(): Promise<Snapshot> {
       );
     }
   }
-  // Auto-correct: if Berth managed something but the configured port has no
-  // listener, scan the listener list for any TCP socket owned by a
-  // descendant of the managed root (think `bun run dev` → vite picking 5173
-  // when we allocated 5172). Persist the real port back to `apps.port` so
-  // the dashboard, the prober, and any later tailnet ops all line up.
-  const corrections: { id: string; port: number }[] = [];
+  // Auto-correct — two passes:
+  //
+  //   PASS 1 (single-process apps): if Berth managed the app but the
+  //     configured port has no listener, walk descendants of managedPid for
+  //     a matching listener (think `bun run dev` → vite picking 5173 when
+  //     we allocated 5172). Skipped for monorepo roots — they never own a
+  //     single port; their subapps do.
+  //
+  //   PASS 2 (monorepo children): if the app's parent is running and its
+  //     configured port has no listener, walk the PARENT's tree for
+  //     listeners and disambiguate by process cwd == child.project_path.
+  //     Fixes the "turbo run dev spawned an api on 3002 but berth-control
+  //     had the child registered at 8232" class of drift.
+  //
+  // Persisted back to apps.port so the dashboard, tailnet ops, and next
+  // start all line up. Event-logged per correction so the operator sees
+  // it in the audit trail.
+  const corrections: { id: string; port: number; from: number | null; reason: string }[] = [];
   const ancestorCache = new Map<number, Map<number, boolean>>();
+
+  // PASS 1 — direct managed apps.
   for (const a of apps) {
+    if (a.is_monorepo) continue; // roots don't own a port
     const st = byApp[a.id];
     if (st.serving) continue;
     if (st.managedPid == null) continue;
@@ -200,7 +217,12 @@ export async function _snapshot(): Promise<Snapshot> {
       }
     }
     if (chosen && chosen.port !== a.port) {
-      corrections.push({ id: a.id, port: chosen.port });
+      corrections.push({
+        id: a.id,
+        port: chosen.port,
+        from: a.port,
+        reason: `managed tree yielded :${chosen.port}`
+      });
       st.serving = true;
       st.listenerPid = chosen.pid;
       st.listenerCmd = chosen.cmd;
@@ -208,11 +230,98 @@ export async function _snapshot(): Promise<Snapshot> {
       if (tsMap) st.tailscale = { port: tsMap.tailscalePort, funnel: tsMap.funnel };
     }
   }
+
+  // PASS 2 — monorepo children. Build a lookup: parent_id → parent's
+  // managedPid. Only parents currently supervised by berth-control expose
+  // a walkable tree for children.
+  const parentPids = new Map<string, number>();
+  for (const a of apps) {
+    const st = byApp[a.id];
+    if (st.managedPid != null) parentPids.set(a.id, st.managedPid);
+  }
+  // Ports already claimed post-pass-1 — used to disambiguate when cwd
+  // matching fails and we must fall back to "first free listener in tree".
+  const claimedPorts = new Set<number>();
+  for (const a of apps) {
+    const eff = corrections.find((c) => c.id === a.id)?.port ?? a.port;
+    if (eff) claimedPorts.add(eff);
+  }
+  // Sort listeners so a subapp's PRIMARY server port wins over its
+  // debugger/inspector port when both share a cwd:
+  //   1. If child.port is set, exact matches on that port float first —
+  //      the operator's intent trumps any heuristic.
+  //   2. Non-ephemeral ports (< 49152) float above ephemeral. Wrangler's
+  //      inspector, node's --inspect, etc. bind on OS-picked ephemeral
+  //      ports (49152+), and the operator wants the user-facing server,
+  //      not the debug channel.
+  //   3. Break ties by ascending port — the primary server almost always
+  //      has the lower number in dev-server conventions.
+  function rankFor(l: (typeof listeners)[number], preferPort: number | null): number {
+    if (preferPort != null && l.port === preferPort) return 0;
+    if (l.port < 49152) return 1;
+    return 2;
+  }
+
+  for (const a of apps) {
+    if (!a.parent_id) continue;
+    const st = byApp[a.id];
+    if (st.serving) continue;
+    const parentPid = parentPids.get(a.parent_id);
+    if (!parentPid) continue;
+    let myCache = ancestorCache.get(parentPid);
+    if (!myCache) {
+      myCache = new Map();
+      ancestorCache.set(parentPid, myCache);
+    }
+    // Prefer a listener whose PID's cwd matches this child's project_path.
+    // Score-then-lowest-port so the primary server wins over an inspector.
+    const candidates = listeners
+      .filter((l) => l.isLocal && !!l.pid)
+      .filter((l) => !claimedPorts.has(l.port))
+      .filter((l) => isAncestor(l.pid!, parentPid, myCache!))
+      .filter((l) => {
+        const cwd = procCwd(l.pid!);
+        return cwd && cwd === a.project_path;
+      });
+    candidates.sort((x, y) => {
+      const rx = rankFor(x, a.port);
+      const ry = rankFor(y, a.port);
+      if (rx !== ry) return rx - ry;
+      return x.port - y.port;
+    });
+    const pick = candidates[0] ?? null;
+    const chosen = pick
+      ? { port: pick.port, pid: pick.pid!, cmd: pick.cmd }
+      : null;
+    if (chosen && chosen.port !== a.port) {
+      corrections.push({
+        id: a.id,
+        port: chosen.port,
+        from: a.port,
+        reason: `parent tree cwd match → :${chosen.port}`
+      });
+      st.serving = true;
+      st.up = true;
+      st.listenerPid = chosen.pid;
+      st.listenerCmd = chosen.cmd;
+      claimedPorts.add(chosen.port);
+      const tsMap = tsByLocal.get(chosen.port);
+      if (tsMap) st.tailscale = { port: tsMap.tailscalePort, funnel: tsMap.funnel };
+    }
+  }
+
   if (corrections.length > 0) {
     for (const c of corrections) {
       db.update(schema.apps)
         .set({ port: c.port, updated_at: new Date() })
         .where(eq(schema.apps.id, c.id))
+        .run();
+      db.insert(schema.events)
+        .values({
+          app_id: c.id,
+          level: 'info',
+          msg: `port corrected: was ${c.from ?? '(none)'}, now ${c.port} — ${c.reason}`
+        })
         .run();
     }
   }

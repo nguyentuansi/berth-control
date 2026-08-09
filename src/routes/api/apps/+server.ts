@@ -80,6 +80,10 @@ interface CreateBody {
   start_cmd?: string | null;
   group_tag?: string | null;
   healthcheck_url?: string | null;
+  /** If true, this is a monorepo root — a dispatcher whose children own the
+   *  real listener ports. Roots don't get an auto-picked port; the port
+   *  reconcile pass populates each child from the process tree instead. */
+  is_monorepo?: boolean;
 }
 
 /** Register a new app. Path must exist; name and id are derived from the
@@ -107,9 +111,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   if (port != null && (!Number.isFinite(port) || port < 1 || port > 65535)) {
     throw error(400, 'port must be 1..65535');
   }
+  const isMonorepo = body.is_monorepo === true;
   // No port given → ask the picker. Keeps the row immediately useful for the
-  // dashboard's listener-matching, uptime tracking, and tailnet ops.
-  if (port == null) {
+  // dashboard's listener-matching, uptime tracking, and tailnet ops. Skipped
+  // for monorepo roots — they're dispatchers, not listeners; children own
+  // the real ports (see the port-reconcile pass in _snapshot()).
+  if (port == null && !isMonorepo) {
     port = await suggestPort(abs, kind);
   }
   db.insert(schema.apps)
@@ -122,7 +129,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       start_cmd: body.start_cmd ?? null,
       group_tag: body.group_tag ?? null,
       healthcheck_url: body.healthcheck_url ?? null,
-      hidden: false
+      hidden: false,
+      is_monorepo: isMonorepo
     })
     .run();
   db.insert(schema.events)

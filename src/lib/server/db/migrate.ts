@@ -247,5 +247,22 @@ export function ensureSchema() {
     /* no users yet or first migration — nothing to backfill */
   }
 
+  // Monorepo roots never own a port. Roots are dispatchers — their `up`
+  // signal is PID-alive, not a listener. Child subapps carry the real
+  // ports, and the port-reconcile pass in _snapshot() aligns each child
+  // to whatever its process tree actually listens on. If a root has a
+  // stored port it was set by an older berth-control that auto-picked
+  // one at import, or by the previous single-pass correction that
+  // mis-attributed a child's listener to the root. Null it once here so
+  // reconcile can proceed cleanly and the root's card stops
+  // double-claiming a child's port on the dashboard.
+  try {
+    sqlite.exec(`UPDATE apps SET port = NULL WHERE is_monorepo = 1 AND port IS NOT NULL`);
+  } catch {
+    /* is_monorepo column missing on a very old DB — the ALTER above adds
+       it, but if we ran before that in the same boot the UPDATE errors.
+       Ignore; next boot's migration order is deterministic. */
+  }
+
   sqlite.close();
 }

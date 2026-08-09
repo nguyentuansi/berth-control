@@ -251,30 +251,72 @@ async function verifyServeReachable(localPort: number): Promise<void> {
 }
 
 /**
- * Remove the `tailscale serve` mapping that publishes a given tailnet-side
- * HTTPS port. Runs `tailscale serve --https=<port> off`. Idempotent: tailscale
- * exits non-zero if there's no such mapping, which we treat as success.
+ * Remove any `tailscale serve` mapping on a given tailnet-side port,
+ * regardless of mode. Sweeps `--https`, `--tcp`, and `--tls-terminated-tcp`
+ * in sequence so a pre-existing mapping in a mode that differs from what
+ * addServeMapping wants to publish (HTTPS) doesn't wedge the whole port.
+ *
+ * Concrete failure this fixes: a bare TCP mapping on port N (e.g. from an
+ * older manual `tailscale serve --tls-terminated-tcp=N tcp://localhost:N`
+ * config) makes `--https=N off` error with `cannot remove web handler;
+ * currently serving TCP`. Before this sweep, that error propagated to
+ * addServeMapping's preclean and got silently swallowed — then the follow-
+ * up `--https=N http://...` failed with "cannot serve web; already serving
+ * TCP" and the whole tailnet setup failed.
+ *
+ * Idempotent: any "not currently serving" / "no such" / "cannot remove …
+ * handler; currently serving …" error is treated as no-op for that mode
+ * (the port simply wasn't in that mode). If a non-HTTPS mode actually got
+ * cleared, log a warning so the operator sees which mapping berth swept.
  */
 export async function removeServeMapping(tailscalePort: number): Promise<void> {
-  const args = ['serve', `--https=${tailscalePort}`, 'off'];
-  const benign = (m: string) => /not currently serving|no such|not found/i.test(m);
-  try {
-    await exec('tailscale', args, { timeout: 8000 });
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    if (benign(msg)) {
-      /* mapping wasn't there — idempotent no-op */
-    } else if (process.platform === 'linux' && /permission|denied|root|operator/i.test(msg)) {
-      try {
-        await exec('sudo', ['-n', 'tailscale', ...args], { timeout: 8000 });
-      } catch (e2) {
-        const m2 = e2 instanceof Error ? e2.message : String(e2);
-        if (!benign(m2)) throw e2;
+  // "not currently serving" — no mapping in this mode.
+  // "no such" / "not found" — same.
+  // "cannot remove … handler; currently serving …" — this port IS mapped,
+  //   but in a different mode. Benign for THIS mode; the sibling call for
+  //   the actual mode will do the real removal.
+  const benign = (m: string) =>
+    /not currently serving|no such|not found|cannot remove [a-z ]+handler; currently serving/i.test(
+      m
+    );
+
+  const modes: Array<{ flag: string; label: string }> = [
+    { flag: `--https=${tailscalePort}`, label: 'https' },
+    { flag: `--tcp=${tailscalePort}`, label: 'tcp' },
+    { flag: `--tls-terminated-tcp=${tailscalePort}`, label: 'tls-terminated-tcp' }
+  ];
+
+  for (const { flag, label } of modes) {
+    const args = ['serve', flag, 'off'];
+    try {
+      await exec('tailscale', args, { timeout: 8000 });
+      if (label !== 'https') {
+        console.warn(
+          `[tailscale] preclean: cleared ${label} mapping on :${tailscalePort} to make room for berth's HTTPS mapping`
+        );
       }
-    } else {
-      throw e;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (benign(msg)) {
+        /* nothing in this mode — try the next */
+      } else if (process.platform === 'linux' && /permission|denied|root|operator/i.test(msg)) {
+        try {
+          await exec('sudo', ['-n', 'tailscale', ...args], { timeout: 8000 });
+          if (label !== 'https') {
+            console.warn(
+              `[tailscale] preclean: cleared ${label} mapping on :${tailscalePort} to make room for berth's HTTPS mapping`
+            );
+          }
+        } catch (e2) {
+          const m2 = e2 instanceof Error ? e2.message : String(e2);
+          if (!benign(m2)) throw e2;
+        }
+      } else {
+        throw e;
+      }
     }
   }
+
   // Stop the matching Host-rewrite proxy if one is up. Convention from
   // addServeMapping: tailscalePort == the local dev port == the key the
   // proxy registry is indexed by. Idempotent — no proxy means no-op.

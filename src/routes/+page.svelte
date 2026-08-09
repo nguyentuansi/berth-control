@@ -34,6 +34,7 @@
   import VisibilityBadge from '$lib/components/VisibilityBadge.svelte';
   import GrantsModal from '$lib/components/GrantsModal.svelte';
   import RemoveAppModal from '$lib/components/RemoveAppModal.svelte';
+  import FixSuggestionModal from '$lib/components/FixSuggestionModal.svelte';
   // The vite-config patcher was removed — tailnet hostnames now route
   // through berth-control's Host-rewrite proxy (src/lib/server/host-rewrite-proxy.ts)
   // so no user-repo edit is ever required.
@@ -111,6 +112,77 @@
   let repoState: Record<string, RepoState> = $state({});
   let es: EventSource | null = null;
   let busy: Record<string, 'start' | 'stop' | 'restart' | 'tailnet' | null> = $state({});
+
+  // Claude Code suggestion modal for pull failures. Opened from the "Fix"
+  // action in the pull-error toast; server calls `claude -p` with edit tools
+  // disabled and returns text only. See src/lib/server/claude-suggest.ts.
+  let fixModal: {
+    appId: string;
+    appName: string;
+    kind: string;
+    loading: boolean;
+    suggestion: string | null;
+    errorMessage: string | null;
+    elapsedMs: number | null;
+  } | null = $state(null);
+
+  async function showFixSuggestion(
+    appId: string,
+    kind: string,
+    rawGitError: string,
+    branch: string | null
+  ) {
+    fixModal = {
+      appId,
+      appName: appName(appId),
+      kind,
+      loading: true,
+      suggestion: null,
+      errorMessage: null,
+      elapsedMs: null
+    };
+    try {
+      // execute: true → Claude runs git commands directly (safe subset:
+      // Bash(git *) + Edit + Read; prompt forbids push/hard-reset/etc.).
+      // The modal shows the transcript, not a menu of options — user asked
+      // for proactive fix, not "here are your choices."
+      const r = await fetch(`/api/apps/${appId}/repo/suggest-fix`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          kind,
+          raw_git_error: rawGitError,
+          branch,
+          execute: true
+        })
+      });
+      const body = (await r.json()) as
+        | { ok: true; suggestion: string; elapsed_ms: number }
+        | { ok: false; error: string; reason: string };
+      if (!fixModal || fixModal.appId !== appId) return;
+      if (body.ok) {
+        fixModal = {
+          ...fixModal,
+          loading: false,
+          suggestion: body.suggestion,
+          elapsedMs: body.elapsed_ms
+        };
+        // Refresh repo state — the pull just succeeded, so commits_behind
+        // etc. need to update on the card without waiting for the next
+        // background sweep.
+        void invalidateAll();
+      } else {
+        fixModal = { ...fixModal, loading: false, errorMessage: body.error };
+      }
+    } catch (e) {
+      if (!fixModal || fixModal.appId !== appId) return;
+      fixModal = {
+        ...fixModal,
+        loading: false,
+        errorMessage: e instanceof Error ? e.message : String(e)
+      };
+    }
+  }
 
   // Detect which pipeline the user is currently viewing Berth through.
   let pageHost: string = $state('');
@@ -276,17 +348,45 @@
         const raw = await r.text();
         let title = 'Pull failed';
         let description = summarizeError(raw, r.status);
+        let structuredKind: string | null = null;
+        let structuredError: string | null = null;
         try {
           const outer = JSON.parse(raw);
           const inner = JSON.parse(outer?.error?.message ?? outer?.message ?? '');
           if (inner?.kind && inner?.hint) {
             title = `Pull failed: ${appName(id)}`;
             description = `${inner.hint}\n\ngit: ${inner.error ?? ''}`.trim();
+            structuredKind = inner.kind;
+            structuredError = inner.error ?? '';
           }
         } catch {
           /* not our structured shape — keep summarizeError fallback */
         }
-        toast.update(tid, { kind: 'error', title, description, durationMs: 12_000 });
+        // Show a "Fix" action for classified failures where Claude Code can
+        // reasonably help. Skip pure infra errors (network, missing repo)
+        // where a text suggestion adds no value.
+        const canSuggest =
+          structuredKind &&
+          structuredKind !== 'network' &&
+          structuredKind !== 'not-a-repo';
+        toast.update(tid, {
+          kind: 'error',
+          title,
+          description,
+          durationMs: canSuggest ? 0 : 12_000,
+          action: canSuggest
+            ? {
+                label: 'Fix',
+                onClick: () =>
+                  showFixSuggestion(
+                    id,
+                    structuredKind!,
+                    structuredError ?? description,
+                    repoState[id]?.default_branch ?? null
+                  )
+              }
+            : undefined
+        });
         return;
       }
       const j = (await r.json()) as { ok: true; new_sha: string };
@@ -1145,6 +1245,18 @@
       onToggleExpand={() => (miniLogExpanded = !miniLogExpanded)}
     />
   {/if}
+{/if}
+
+{#if fixModal}
+  <FixSuggestionModal
+    appName={fixModal.appName}
+    kind={fixModal.kind}
+    loading={fixModal.loading}
+    suggestion={fixModal.suggestion}
+    errorMessage={fixModal.errorMessage}
+    elapsedMs={fixModal.elapsedMs}
+    onClose={() => (fixModal = null)}
+  />
 {/if}
 
 {#if data.apps.length === 0}

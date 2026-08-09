@@ -2,6 +2,14 @@ import { writable, get } from 'svelte/store';
 
 export type ToastKind = 'info' | 'success' | 'error' | 'loading';
 
+export interface ToastAction {
+  /** Button label. Kept short — the toast is narrow. */
+  label: string;
+  /** Click handler. Return a promise if async — the toast stays sticky
+   *  while the promise resolves so the user sees the outcome. */
+  onClick: () => void | Promise<void>;
+}
+
 export interface Toast {
   id: string;
   kind: ToastKind;
@@ -9,6 +17,9 @@ export interface Toast {
   description?: string;
   /** 0 → sticky until dismissed. Otherwise auto-dismiss in this many ms. */
   durationMs: number;
+  /** Optional in-toast action (e.g. "Fix"). When present the toast stays
+   *  sticky (durationMs is treated as 0) until the user acts or dismisses. */
+  action?: ToastAction;
 }
 
 const _toasts = writable<Toast[]>([]);
@@ -31,7 +42,9 @@ function arm(id: string, durationMs: number) {
 function add(t: Omit<Toast, 'id'>): string {
   const id = `t${++counter}`;
   _toasts.update((arr) => [...arr, { ...t, id }]);
-  arm(id, t.durationMs);
+  // A toast with an action is meaningless if it disappears before the
+  // user reaches it — pin it until they click or dismiss.
+  arm(id, t.action ? 0 : t.durationMs);
   return id;
 }
 
@@ -51,7 +64,8 @@ export function update(id: string, patch: Partial<Omit<Toast, 'id'>>): void {
   _toasts.update((arr) =>
     arr.map((x) => (x.id === id ? { ...x, ...patch } : x))
   );
-  arm(id, patch.durationMs ?? get(_toasts).find((x) => x.id === id)!.durationMs);
+  const next = get(_toasts).find((x) => x.id === id)!;
+  arm(id, next.action ? 0 : (patch.durationMs ?? next.durationMs));
 }
 
 export const toast = {

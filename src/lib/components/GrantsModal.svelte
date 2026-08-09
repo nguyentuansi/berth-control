@@ -27,12 +27,28 @@
   } = $props();
 
   type Grant = { user_login: string; granted_at: number; granted_by: string | null };
+  type User = { login: string; role: string; display_name: string | null };
 
   let grants: Grant[] = $state([]);
-  let newLogin = $state('');
+  let users: User[] = $state([]);
+  let selectedLogin = $state('');
   let busy = $state(false);
 
-  async function load() {
+  // Filter to just the users who CAN be granted access: exclude the owner
+  // (implicit access) and anyone already granted. Recomputed via $derived
+  // so removing a grant makes that user reappear in the picker instantly.
+  const grantedSet = $derived(new Set(grants.map((g) => g.user_login)));
+  const grantable = $derived(
+    users.filter(
+      (u) => u.login !== app.owner_login && !grantedSet.has(u.login)
+    )
+  );
+
+  function labelFor(u: User): string {
+    return u.display_name ? `${u.display_name} (${u.login})` : u.login;
+  }
+
+  async function loadGrants() {
     try {
       const r = await fetch(`/api/apps/${encodeURIComponent(app.id)}/grants`);
       if (r.ok) grants = (await r.json()).grants ?? [];
@@ -40,10 +56,23 @@
       /* */
     }
   }
-  onMount(load);
+
+  async function loadUsers() {
+    try {
+      const r = await fetch('/api/users');
+      if (r.ok) users = (await r.json()).users ?? [];
+    } catch {
+      /* */
+    }
+  }
+
+  onMount(() => {
+    void loadGrants();
+    void loadUsers();
+  });
 
   async function addGrant() {
-    const login = newLogin.trim();
+    const login = selectedLogin.trim();
     if (!login) return;
     busy = true;
     try {
@@ -56,8 +85,8 @@
         toast.error('Grant failed', await r.text());
         return;
       }
-      newLogin = '';
-      await load();
+      selectedLogin = '';
+      await loadGrants();
     } finally {
       busy = false;
     }
@@ -69,7 +98,7 @@
         `/api/apps/${encodeURIComponent(app.id)}/grants/${encodeURIComponent(login)}`,
         { method: 'DELETE' }
       );
-      if (r.ok) await load();
+      if (r.ok) await loadGrants();
       else toast.error('Revoke failed', await r.text());
     } catch (e) {
       toast.error('Revoke failed', e instanceof Error ? e.message : String(e));
@@ -124,14 +153,26 @@
           void addGrant();
         }}
       >
-        <input
-          class="b-input"
-          type="text"
-          placeholder="user login (e.g. nguyentuansi or me@example.com)"
-          bind:value={newLogin}
-          disabled={busy}
-        />
-        <button class="b-btn primary" type="submit" disabled={busy || !newLogin.trim()}>
+        <select
+          class="b-input picker"
+          bind:value={selectedLogin}
+          disabled={busy || grantable.length === 0}
+          aria-label="Pick a user to grant access"
+        >
+          <option value="" disabled>
+            {#if users.length === 0}
+              Loading users…
+            {:else if grantable.length === 0}
+              Everyone already has access
+            {:else}
+              Pick a user…
+            {/if}
+          </option>
+          {#each grantable as u (u.login)}
+            <option value={u.login}>{labelFor(u)}</option>
+          {/each}
+        </select>
+        <button class="b-btn primary" type="submit" disabled={busy || !selectedLogin}>
           <UserPlus size={13} /> Grant
         </button>
       </form>
@@ -202,8 +243,9 @@
     display: flex;
     gap: 6px;
   }
-  .add input {
+  .add .picker {
     flex: 1;
+    min-width: 0;
   }
   ul.grants {
     list-style: none;

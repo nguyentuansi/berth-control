@@ -159,6 +159,51 @@ export function pidAlive(pid: number): boolean {
 }
 
 /**
+ * Best-effort read of a process's current working directory.
+ * Used by the port-reconcile loop to match listeners inside a monorepo's
+ * process tree to the right registered subapp (child.project_path == cwd).
+ *
+ * macOS: `lsof -a -p <pid> -d cwd -Fn`. The `n` line carries the cwd path.
+ *   We shell out because macOS has no /proc; the cost is one exec per PID
+ *   inspected, and we only inspect PIDs that hold a listener in the tree.
+ * Linux: `readlink /proc/<pid>/cwd` — one syscall, no exec.
+ *
+ * Returns null on any failure (permission, pid gone, unknown OS) so the
+ * caller can fall through to other match strategies.
+ */
+export function procCwd(pid: number): string | null {
+  if (!Number.isFinite(pid) || pid <= 0) return null;
+  if (process.platform === 'linux') {
+    try {
+      const link = `/proc/${pid}/cwd`;
+      // Use readFileSync-of-symlink via readlink; node has fs.readlinkSync.
+      // Imported lazily at call time to avoid pulling `fs` into hot paths
+      // that only need pidAlive.
+      const { readlinkSync } = require('node:fs') as typeof import('node:fs');
+      return readlinkSync(link);
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], {
+        encoding: 'utf8',
+        timeout: 1500,
+        stdio: ['ignore', 'pipe', 'ignore']
+      });
+      for (const line of out.split('\n')) {
+        if (line.startsWith('n')) return line.slice(1);
+      }
+    } catch {
+      /* fall through */
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
  * Read /proc/<pid>/cgroup and classify what supervisor (if any) put the
  * process there. Useful for explaining why a port-bound process is running:
  * a `.service` leaf is a systemd unit (extracted as `unit`); a `.scope`
