@@ -24,12 +24,13 @@ Port 5202 is berth-control's default; demo mode uses 5203. Both are claimed in y
 
 ## Boot sequence
 
-`src/hooks.server.ts` runs `bootOnce()` on the first request, not at module load. Order:
+`src/hooks.server.ts` runs `bootOnce()` from the `init` hook, once the server's own port answers (and from `handle`, which is a no-op by then). It used to run only on the first request: after a restart nobody was looking at, apps stayed un-attached, the tailnet proxies stayed dead and the host monitor did not run until someone opened the dashboard. `init` also runs during `vite build`, so it checks `building`. It waits for the port because `reattachProxiesOnBoot()` probes every mapping's local target, and berth-control's own mapping looks dead before the server listens. Order:
 
 1. `ensureSchema()` — idempotent `CREATE TABLE IF NOT EXISTS` in `src/lib/server/db/migrate.ts`. This is the runtime path; `db:push` is dev-only.
 2. If `BERTH_CONTROL_DEMO=1`: skip the next two steps.
 3. `reattachOnBoot()` — scans `runs` rows with `stopped_at IS NULL`, checks `pidAlive`, and re-claims the in-memory `Map` in `supervisor.ts`. Survives Vite HMR because PIDs are persisted.
 4. `importPortsMd()` — parses `~/PORTS.md` (or `BERTH_CONTROL_PORTS_MD`) into the `apps` table.
+5. `startSelfLimit()` — berth-control bounds itself (see "Limits" below).
 
 Then `identify(event)` runs on every request and assigns `event.locals.user`.
 
@@ -42,6 +43,36 @@ Then `identify(event)` runs on every request and assigns `event.locals.user`.
 - Stop = `process.kill(-pgid, 'SIGTERM')` (negative PID = whole group), wait 5s, then `SIGKILL`. Don't bypass the negative-PGID kill — it's how child processes (e.g. vite + the framework subprocess) get reaped together.
 - The in-memory `live` map is per-process; if a request lands on a fresh module (Vite reload), `reattachOnBoot()` is the recovery path. PIDs in the DB are the source of truth, not the in-memory map.
 - `start_cmd` is run via `/bin/bash -c`. Treat it as code, not config — every change is a remote-exec primitive.
+- **The run's root process is a governor, not the command.** `startApp` spawns `node tools/governed.mjs <flags> -- /bin/bash -c <start_cmd>`; see "Limits" below. `runs.pid` is the governor's pid, and the command is its child in its own process group. Stop still works the same way: it signals every pid in the tree.
+- **A start command must stay in the foreground.** The governor stops whatever a command leaves behind when it exits, so one that backgrounds itself and returns is stopped with it. `{"govern": false}` in the app's `limits` runs it bare.
+
+**Limits (`src/lib/server/limits.ts`, `tools/governed.mjs`).** Every app runs under a governor: a separate process that samples the app's process tree every 30 s, restarts it when it crosses a limit, and stops it when nobody has used it. Why: on 2026-10-05 a `wrangler dev` this dashboard had started 36 days earlier held 245 749 sockets, 19.8 GB and a full core for 20 hours, and nothing here bounded what it started.
+
+| App | open files / process | memory | CPU stuck | age | idle stop |
+|---|---|---|---|---|---|
+| `wrangler`, or a monorepo root with a `wrangler` child | 2048 | process 4096 MB, tree 25% of RAM | 20 min | 12 h | 3 h |
+| `vite`, `node`, `bun`, `monorepo` | 4096 | process 4096 MB, tree 25% of RAM | 20 min | — | — |
+| anything else | 4096 | process 4096 MB, tree 25% of RAM | — | — | — |
+
+- **wrangler's memory limit is not tighter than the others**, although its own processes are small: a start command usually builds first, and the build is in the tree (measured on berth's apps/cloud: one build process at 1629 MB).
+- **The governor is a separate process on purpose.** The bound travels with the app: it acts while berth-control restarts, and it does not depend on this process having booted.
+- **`tools/governed.mjs` is a copy.** Its source and its tests are in berth (`tools/dev/governed.mjs`, `tools/parity/dev-cycle.test.mjs` section 3). Change it there and run `node tools/dev/sync-governed.mjs`; berth's gate fails when the two differ. Do not edit the copy.
+- **A missing governor refuses the start.** Starting the app bare would be the unbounded process this exists to prevent, with nobody told.
+- **Per app:** `apps.limits` is JSON, nullable. Keys `maxFds`, `maxRssMb`, `maxProcRssMb`, `cpuStuckMin`, `maxAgeH`, `idleStopH` replace the kind's value (0 switches a limit off); `{"govern": false}` runs the app bare. `GET|PUT /api/apps/<id>/limits`. A change applies from the app's next start, because the flags are on the governor's command line. There is no form field yet.
+- **"Used"**, for the idle stop, is a line of output or a TCP connection to a port the tree listens on from outside the tree. A stop that berth-control did not ask for shows as the run exiting 0.
+- **The record is a file, not the pipe.** Each run gets `~/.berth-control/logs/<app>/<run>.governor.log` (the `GOVERNED_LOG` variable; a governor nested deeper inherits it and writes to the same file). `mirrorGovernorLog` copies the lines that restart, stop or cannot measure into `events` (level `warn`, prefix `governor:`, or `governor (<name>):` for a nested one) every 10 s and when the run ends. Each line carries its own time and a line already in `events` is skipped, so a re-attach after a restart picks up exactly what was missed. The pipe could not do this: it dies with berth-control, and turbo prefixes the line and moves it to stdout.
+- **A health probe counts as use.** While a dashboard tab is open, an app with a `healthcheck_url` is probed every 2 s, which is a connection from outside its tree. Do not expect the idle stop to act on such an app while someone has the dashboard open.
+- **Stop and Start un-publish the tailnet address.** They always did (`releaseTailnetMapping`); the UI's "Start with tailnet" re-adds it. A script that restarts an app through the API must `POST /api/apps/<id>/tailscale-serve` afterwards. A governor's own restart keeps the run, so the mapping stays.
+- **berth-control bounds itself** (`self-limit.ts`): over `BERTH_CONTROL_MAX_OPEN_FILES` (4096) or `BERTH_CONTROL_MAX_RSS_MB` (2048) it writes an event and sends itself SIGTERM; launchd starts the next one, which re-attaches the apps. Not in its first 10 minutes; a limit already past half at the first sample is ignored. Being unable to list its own descriptors (EMFILE) is the breach itself, with no grace: at the ceiling the listing fails, and that must not read as "unknown, so fine".
+- **An uncaught exception ends the process.** The handler in `hooks.server.ts` used to re-throw from `setImmediate`, which came straight back to itself: 136 680 passes in 2 s on Node 22, the process alive and spinning. A failed spawn got there, because `startApp` had no `error` listener on the child. It has one now, and the governor is run by `process.argv0` (what launchd was told, a stable link) rather than `process.execPath` (Homebrew's versioned keg, which an upgrade deletes).
+
+**Shutdown must not wait for anyone.** `gracefulShutdown` (`hooks.server.ts`) sets its 5 s exit timer FIRST, and `HostRewriteProxy.stop()` destroys its client sockets. Measured 2026-10-06 with the timer set last and `stop()` only calling `close()`: a SIGTERM left the process alive for good (a `close()` callback waits for every client to leave, and a browser tab with an HMR socket never does), with no listener on :5202 and launchd starting nothing because nothing had exited. The dashboard was down until the process was killed by hand. With the fix, and a connection held open through a proxy: gone 52 ms after SIGTERM, the next one listening after 302 ms. The self-limit above ends through this path.
+
+**To put a new build live:** build in a copy under Node 22 with its own `HOME` and `BERTH_CONTROL_DB` (the build opens the database), try it as a second instance on another port with a `tailscale` stub first in `PATH`, then swap `build/` and SIGTERM the daemon. If the old process is still there after 10 s, SIGKILL it.
+
+**Sockets berth-control opens must be closed by berth-control.** Measured after 37 days up: 37 sockets to its apps, closed by the other side and still held here. Two causes, both reproduced on Node 22 and fixed:
+- `probeHealth` read only the status. An unread `fetch` body keeps its socket until the garbage collector reaches the Response: cancel it.
+- `HostRewriteProxy`: a client leaving mid-response closes `res`, not `req` (`aborted` fires only while the request is arriving), and `pipe` then stops reading upstream for ever. The upstream dying mid-response left the client hanging the same way. An upgrade bridge must end when either side ends: the client socket comes from an http server, so `allowHalfOpen` is on.
 
 **Live state (`/api/state` SSE).** One subscriber polls `ss -tlnp` + `/proc` + `tailscale serve status` + per-app healthchecks every 2s and emits a combined snapshot. `tailscale serve status` is cached for 5s in `tailscale-serve.ts`. Do not call `ss` or `tailscale` from other routes — go through the prober.
 
@@ -51,9 +82,9 @@ Then `identify(event)` runs on every request and assigns `event.locals.user`.
 
 ## Schema
 
-Single SQLite database (WAL mode), schema in `src/lib/server/db/schema.ts`. Tables: `apps`, `runs`, `events`, `log_chunks`, `users`, `snapshots`. For additive changes during development use `bun run db:push`; for the runtime path also update the `CREATE TABLE IF NOT EXISTS` in `migrate.ts` so cold boot still works.
+Single SQLite database (WAL mode), schema in `src/lib/server/db/schema.ts`. Tables: `apps`, `runs`, `events`, `log_chunks`, `users`, `snapshots`, `host_readings`, `host_thresholds`. `host_readings.open_files` / `open_files_max` are the machine's open files and the kernel's ceiling; the `open_files_pct` threshold (default 10%) fires an event that names the process holding the most. For additive changes during development use `bun run db:push`; for the runtime path also update the `CREATE TABLE IF NOT EXISTS` in `migrate.ts` so cold boot still works.
 
-`apps.kind` is a free-text discriminator (`vite|wrangler|bun|node|cargo|gradle|java|shell|docker`) used by `start-cmd-suggester.ts` and the dashboard's grouping. To add a new ecosystem, branch in `start-cmd-suggester.ts` on the marker file (e.g. `deno.json`).
+`apps.kind` is a free-text discriminator (`vite|wrangler|bun|node|cargo|gradle|java|shell|docker`) used by `start-cmd-suggester.ts`, the dashboard's grouping, and `limits.ts` (the kind decides what the app's governor enforces). To add a new ecosystem, branch in `start-cmd-suggester.ts` on the marker file (e.g. `deno.json`).
 
 ## PORTS.md format
 

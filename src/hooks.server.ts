@@ -1,4 +1,5 @@
-import type { Handle } from '@sveltejs/kit';
+import type { Handle, ServerInit } from '@sveltejs/kit';
+import { building } from '$app/environment';
 import { ensureSchema } from '$lib/server/db/migrate.js';
 import { reattachOnBoot } from '$lib/server/supervisor.js';
 import { reattachProxiesOnBoot } from '$lib/server/tailscale-serve.js';
@@ -11,6 +12,7 @@ import { startBackgroundSweep } from '$lib/server/repo-fetcher.js';
 import { startHostMonitor, stopHostMonitor } from '$lib/server/monitor/collector.js';
 import { listHostRewriteProxies, stopHostRewriteProxy } from '$lib/server/host-rewrite-proxy.js';
 import { acquireSingletonLock, releaseSingletonLock, LOCK_PATH } from '$lib/server/singleton.js';
+import { startSelfLimit } from '$lib/server/self-limit.js';
 
 // Singleton-instance guard — run BEFORE any other boot work.
 //
@@ -60,9 +62,16 @@ process.on('uncaughtException', (e: NodeJS.ErrnoException) => {
     console.warn('[berth] swallowed stale-asset ENOENT:', e.path);
     return;
   }
-  // Re-throw on the next tick so we don't loop, and so node's default
-  // handler (and any other listeners) still get to see it.
-  setImmediate(() => { throw e; });
+  // Anything else ends the process, as it would with no handler at all.
+  // This used to re-throw from setImmediate "so node's default handler still
+  // sees it" — but with this listener installed there is no default handler:
+  // the throw came straight back here. Measured on Node 22 with a spawn of a
+  // missing program: 136 680 passes in 2 s, the process alive, a third of a
+  // core gone, for ever. Exit instead: launchd starts the next one, and the
+  // apps, each under its own governor, are re-attached at boot.
+  console.error('[berth] uncaught exception — exiting so launchd restarts berth-control:', e?.stack ?? e);
+  try { releaseSingletonLock(); } catch { /* */ }
+  process.exit(1);
 });
 
 // Graceful shutdown — adapter-node already closes the HTTP server on SIGTERM,
@@ -86,6 +95,17 @@ async function gracefulShutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`[berth] ${signal} — shutting down …`);
+  // Whatever happens below, be gone in 5 s. This timer used to be set only
+  // after the awaits further down, so an await that never came back (a proxy
+  // with a client still connected) meant a process that never exited: the
+  // HTTP server already closed, and launchd waiting for an exit before
+  // starting the next one. Measured 2026-10-06: the dashboard stayed down
+  // until the process was killed by hand.
+  setTimeout(() => {
+    console.warn('[berth] shutdown did not finish in 5 s — exiting anyway');
+    releaseSingletonLock();
+    process.exit(0);
+  }, 5000).unref();
   try { stopHostMonitor(); } catch { /* */ }
   const proxies = listHostRewriteProxies();
   await Promise.all(proxies.map((p) => stopHostRewriteProxy(p.devPort).catch(() => {})));
@@ -133,7 +153,53 @@ function bootOnce() {
   // a re-call after a hot-reload is safe. Failures inside startup don't
   // propagate; they're logged and the rest of berth boots normally.
   void startHostMonitor();
+  // berth-control bounds itself too — see self-limit.ts.
+  startSelfLimit();
   console.log(`[berth] ready on http://127.0.0.1:5202`);
+}
+
+// Boot when the server starts, not when the first request happens to arrive.
+// bootOnce() used to run only from `handle`. After a restart nobody was
+// looking at (launchd bringing berth-control back at night), that left the
+// apps un-attached, the tailnet proxies dead and the host monitor — the thing
+// that raises alerts — not running, until someone opened the dashboard.
+// `init` runs once per server start. Not during `vite build`, which also
+// creates a server: booting there would re-attach processes and open proxies
+// from inside a build.
+//
+// It waits for berth-control's own port first. `init` runs BEFORE the HTTP
+// server listens, and boot's reattachProxiesOnBoot() probes every tailnet
+// mapping's local target and "repairs" the dead ones. Probed too early, the
+// dashboard's own mapping (→ localhost:<PORT>) looks dead, and the repair
+// would re-point it at a Host-rewrite proxy. Boot from `handle` never had
+// that problem, because a request arriving means the server is up.
+export const init: ServerInit = () => {
+  if (building) return;
+  void whenListening().then(bootOnce);
+};
+
+/** Resolves once this server accepts connections on its own port, or after
+ *  10 s regardless: boot must not depend on a probe. */
+async function whenListening(): Promise<void> {
+  const { default: net } = await import('node:net');
+  const port = Number(process.env.PORT) || 3000;
+  const host = process.env.HOST && process.env.HOST !== '0.0.0.0' && process.env.HOST !== '::' ? process.env.HOST : '127.0.0.1';
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const up = await new Promise<boolean>((resolve) => {
+      const s = net.createConnection({ host, port, timeout: 300 });
+      const done = (v: boolean) => {
+        s.destroy();
+        resolve(v);
+      };
+      s.on('connect', () => done(true));
+      s.on('error', () => done(false));
+      s.on('timeout', () => done(false));
+    });
+    if (up) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  console.warn(`[berth] own port ${host}:${port} did not answer within 10 s — booting anyway`);
 }
 
 /** Paths reachable while signed out (the login UI itself, the phone-side QR
