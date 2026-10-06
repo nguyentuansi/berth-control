@@ -264,6 +264,8 @@ function persistSample(ts: number, s: HostSample): void {
         disk_total_gb: s.disk_total_gb,
         disk_used_gb: s.disk_used_gb,
         disk_avail_gb: s.disk_avail_gb,
+        open_files: s.open_files,
+        open_files_max: s.open_files_max,
         net_per_iface: j(s.net_per_iface),
         misc_temps: j(s.misc_temps)
       })

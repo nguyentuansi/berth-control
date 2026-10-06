@@ -36,6 +36,12 @@ export interface HostSample {
   disk_used_gb: number | null;
   disk_avail_gb: number | null;
 
+  /** Open files on the whole machine, and the kernel's ceiling for them.
+   *  Sockets count: a process that leaks connections fills this table long
+   *  before it fills RAM. */
+  open_files: number | null;
+  open_files_max: number | null;
+
   /** bytes-per-second per interface name. Discovered at runtime — never
    *  hardcode names like `eno1` / `tailscale0` / `en0`. */
   net_per_iface: Record<string, { rx_bps: number; tx_bps: number }> | null;
@@ -82,6 +88,8 @@ export function emptySample(): HostSample {
     disk_total_gb: null,
     disk_used_gb: null,
     disk_avail_gb: null,
+    open_files: null,
+    open_files_max: null,
     net_per_iface: null,
     misc_temps: null
   };

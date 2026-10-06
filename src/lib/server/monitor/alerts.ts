@@ -2,6 +2,7 @@ import { db } from '../db/index.js';
 import { events, host_thresholds } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
 import type { HostSample } from './sensors-shared.js';
+import { topOpenFileHolder } from './open-files.js';
 
 // Threshold-driven alerting.
 //
@@ -26,6 +27,10 @@ export const METRIC_DEFINITIONS: Array<{
   unit: string;
   defaultWarn: number | null;
   extract: (s: HostSample) => number | null;
+  /** Called only when the threshold fires: where to look. May take seconds,
+   *  so it is not awaited — the alert goes out at once and this follows as a
+   *  second event when it is known. */
+  detail?: () => Promise<string | null>;
 }> = [
   {
     key: 'cpu_temp',
@@ -77,6 +82,20 @@ export const METRIC_DEFINITIONS: Array<{
       if (s.swap_total_mb == null || s.swap_free_mb == null || s.swap_total_mb <= 0) return null;
       return ((s.swap_total_mb - s.swap_free_mb) / s.swap_total_mb) * 100;
     }
+  },
+  {
+    // The share of the kernel's file table in use. 10% is five times this
+    // machine's normal 2%; the 2026-10-05 runaway stood at 52% for 20 hours
+    // while RAM read 65% and no other threshold moved.
+    key: 'open_files_pct',
+    label: 'Open files',
+    unit: '%',
+    defaultWarn: 10,
+    extract: (s) => {
+      if (s.open_files == null || s.open_files_max == null || s.open_files_max <= 0) return null;
+      return (s.open_files / s.open_files_max) * 100;
+    },
+    detail: topOpenFileHolder
   }
 ];
 
@@ -146,6 +165,17 @@ export function evaluateAlerts(sample: HostSample): FiredAlert[] {
         msg: `${def.label} ${value.toFixed(1)}${def.unit} ≥ threshold ${row.warn_value}${def.unit}`
       })
       .run();
+    if (def.detail) {
+      void def
+        .detail()
+        .then((detail) => {
+          if (!detail) return;
+          db.insert(events).values({ app_id: null, level: 'warn', msg: `${def.label}: ${detail}` }).run();
+        })
+        .catch(() => {
+          /* the alert matters more than its footnote */
+        });
+    }
     fired.push({
       key: row.key,
       label: def.label,

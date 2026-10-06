@@ -85,6 +85,7 @@ async function sample(): Promise<HostSample> {
   sampleCpu(s);
   sampleMemory(s);
   sampleDisk(s);
+  sampleOpenFiles(s);
   sampleNet(s);
 
   // Read CPU/GPU temperatures from the in-tree native module first — it's
@@ -250,6 +251,20 @@ function sampleDisk(s: HostSample): void {
     s.disk_avail_gb = kbToGb(availKb);
   } catch {
     /* */
+  }
+}
+
+function sampleOpenFiles(s: HostSample): void {
+  // One sysctl, two lines: the files open right now and the kernel's limit.
+  try {
+    const out = execSync('sysctl -n kern.num_files kern.maxfiles', { encoding: 'utf8', timeout: 800 });
+    const [open, max] = out.trim().split('\n').map((v) => Number(v.trim()));
+    if (Number.isFinite(open) && Number.isFinite(max) && max > 0) {
+      s.open_files = open;
+      s.open_files_max = max;
+    }
+  } catch {
+    /* leave null */
   }
 }
 

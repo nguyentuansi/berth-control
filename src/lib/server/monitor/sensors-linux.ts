@@ -74,6 +74,7 @@ async function sample(): Promise<HostSample> {
   sampleCpu(s);
   sampleMemory(s);
   sampleDisk(s);
+  sampleOpenFiles(s);
   sampleNet(s);
   sampleHwmonTemps(s);
   if (gpuAvailable) sampleGpu(s);
@@ -182,6 +183,19 @@ function sampleDisk(s: HostSample): void {
     s.disk_total_gb = kbToGb(totalKb);
     s.disk_used_gb = kbToGb(usedKb);
     s.disk_avail_gb = kbToGb(availKb);
+  } catch {
+    /* leave null */
+  }
+}
+
+function sampleOpenFiles(s: HostSample): void {
+  // /proc/sys/fs/file-nr: "<allocated> <unused> <max>".
+  try {
+    const [allocated, , max] = readFileSync('/proc/sys/fs/file-nr', 'utf8').trim().split(/\s+/).map(Number);
+    if (Number.isFinite(allocated) && Number.isFinite(max) && max > 0) {
+      s.open_files = allocated;
+      s.open_files_max = max;
+    }
   } catch {
     /* leave null */
   }
