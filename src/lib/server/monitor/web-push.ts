@@ -1,6 +1,7 @@
 import { db } from '../db/index.js';
 import { push_subscriptions, vapid_keys } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
+import { resolvePushContact } from '../config.js';
 
 // Web Push transport for host-monitor alerts.
 //
@@ -37,14 +38,14 @@ let lastInitError: string | null = null;
  *  push is usable. */
 export async function ensureWebPushReady(): Promise<boolean> {
   if (pushConfigured) return true;
-  const contact = process.env.BERTH_CONTROL_MONITOR_PUSH_CONTACT;
-  if (!contact || contact.trim() === '') {
+  const contact = resolvePushContact();
+  if (!contact) {
     lastInitError =
-      'BERTH_CONTROL_MONITOR_PUSH_CONTACT not set; push notifications disabled';
+      'no push contact: set "push_contact" in ~/.berth-control/.config.json (or BERTH_CONTROL_MONITOR_PUSH_CONTACT); push notifications disabled';
     return false;
   }
   if (!isValidContact(contact)) {
-    lastInitError = `BERTH_CONTROL_MONITOR_PUSH_CONTACT must be a mailto: or http(s)://, got ${contact.slice(0, 40)}`;
+    lastInitError = `the push contact must be a mailto: or http(s)://, got ${contact.slice(0, 40)}`;
     return false;
   }
 

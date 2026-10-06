@@ -1,6 +1,7 @@
 import { readdirSync } from 'node:fs';
 import { db } from './db/index.js';
 import { events } from './db/schema.js';
+import { broadcastNotification } from './monitor/web-push.js';
 
 // berth-control bounds itself.
 //
@@ -115,8 +116,16 @@ function check(): void {
   } catch {
     /* the restart matters more than its record */
   }
-  // The SIGTERM handler in hooks.server.ts is the one shutdown path.
-  process.kill(process.pid, 'SIGTERM');
+  void broadcastNotification({
+    title: 'berth-control restarts itself',
+    body: `It holds ${over}. The apps keep running.`,
+    tag: 'berth-control-limit'
+  }).catch(() => {
+    /* the restart matters more than the notice */
+  });
+  // One second for the notice to leave; then the SIGTERM handler in
+  // hooks.server.ts, which is the one shutdown path.
+  setTimeout(() => process.kill(process.pid, 'SIGTERM'), 1000);
 }
 
 /** Start the once-a-minute check. Idempotent. */

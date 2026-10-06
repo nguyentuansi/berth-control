@@ -7,7 +7,8 @@ import { getVapidPublicKey, pushStatus } from '$lib/server/monitor/web-push.js';
 // `applicationServerKey` when calling pushManager.subscribe().
 //
 // Returns { publicKey: null, reason: '...' } when push isn't configured
-// (no BERTH_CONTROL_MONITOR_PUSH_CONTACT in env). The UI hides the enable
+// (no contact: neither `push_contact` in the config file nor
+// BERTH_CONTROL_MONITOR_PUSH_CONTACT in env). The UI hides the enable
 // button in that case and shows the reason inline.
 
 export const GET: RequestHandler = async ({ locals }) => {

@@ -8,6 +8,7 @@ import { apps, runs, events, log_chunks, type App, type Run } from './db/schema.
 import { pidAlive, pidInfo, listListeners, isLocalBind } from './prober.js';
 import { removeServeMapping } from './tailscale-serve.js';
 import { limitsFor, governorPath, governorArgs, describeLimits } from './limits.js';
+import { broadcastNotification } from './monitor/web-push.js';
 
 const LOG_ROOT = resolve(homedir(), '.berth-control/logs');
 
@@ -71,6 +72,11 @@ const GOVERNOR_EVENT = /^(\S+) \[governed:([^\]]+)\] (.*(?:— restarting it|—
  *  exits 0), or given up on (it exits 1). */
 const GOVERNOR_IDLE = /— stopping it/;
 const GOVERNOR_GAVE_UP = /Stopping\./;
+/** A governor line is pushed to the operator's devices when it is mirrored
+ *  within this long of having been said. Older ones — caught up after
+ *  berth-control was away — are recorded, but a phone buzzing about an hour
+ *  ago is noise. */
+const GOVERNOR_NEWS_MS = 10 * 60_000;
 
 /** Where a run's governors write what they do (the GOVERNED_LOG variable).
  *
@@ -113,7 +119,18 @@ function mirrorGovernorLog(appId: string, runId: number): 0 | 1 | null {
         .from(events)
         .where(and(eq(events.app_id, appId), eq(events.ts, ts), eq(events.msg, msg)))
         .get();
-      if (!seen) db.insert(events).values({ app_id: appId, ts, level: 'warn', msg }).run();
+      if (!seen) {
+        db.insert(events).values({ app_id: appId, ts, level: 'warn', msg }).run();
+        if (Date.now() - ts.getTime() < GOVERNOR_NEWS_MS) {
+          void broadcastNotification({
+            title: `${appId}${m[2] === appId ? '' : ` (${m[2]})`}: its governor acted`,
+            body: m[3].slice(0, 300),
+            tag: `governor-${appId}`
+          }).catch(() => {
+            /* the record is in events either way */
+          });
+        }
+      }
     } catch {
       /* DB busy — the next pass catches up */
     }

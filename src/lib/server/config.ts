@@ -24,6 +24,9 @@ import { dirname, resolve } from 'node:path';
 export interface RuntimeConfig {
   db_path?: string;
   projects_dir?: string;
+  /** The contact web push carries in its VAPID token: `mailto:…` or an
+   *  `https://…` URL the operator controls. See resolvePushContact(). */
+  push_contact?: string;
 }
 
 const CONFIG_DIR = resolve(homedir(), '.berth-control');
@@ -75,6 +78,21 @@ export function resolveProjectsDir(): string {
   const envPath = process.env.BERTH_CONTROL_PROJECTS_DIR?.trim();
   if (envPath) return envPath;
   return resolve(homedir(), 'Development');
+}
+
+/** The contact for web push, or null when none is set. Same priority as the
+ *  paths above: the config file, then `BERTH_CONTROL_MONITOR_PUSH_CONTACT`.
+ *
+ *  The file matters here for a practical reason: under launchd the
+ *  environment is the daemon's plist in /Library/LaunchDaemons, which takes
+ *  sudo to change, and for want of that one variable push stayed off — on
+ *  2026-10-05 a runaway process held the machine for 20 hours and the alert
+ *  pipeline had nobody to tell. The file is the operator's own. */
+export function resolvePushContact(): string | null {
+  const fromFile = readConfig().push_contact?.trim();
+  if (fromFile) return fromFile;
+  const fromEnv = process.env.BERTH_CONTROL_MONITOR_PUSH_CONTACT?.trim();
+  return fromEnv || null;
 }
 
 /** What the runtime decided to use, plus where it came from. The Storage
