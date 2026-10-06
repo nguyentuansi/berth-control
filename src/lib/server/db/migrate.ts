@@ -217,8 +217,20 @@ export function ensureSchema() {
     ['visibility', "TEXT NOT NULL DEFAULT 'private'"],
     ['parent_id', 'TEXT'],
     ['is_monorepo', 'INTEGER NOT NULL DEFAULT 0'],
-    ['prebuild_cmd', 'TEXT']
+    ['prebuild_cmd', 'TEXT'],
+    ['limits', 'TEXT']
   ];
+  const hostCols: Array<[string, string]> = [
+    ['open_files', 'INTEGER'],
+    ['open_files_max', 'INTEGER']
+  ];
+  for (const [col, type] of hostCols) {
+    try {
+      sqlite.exec(`ALTER TABLE host_readings ADD COLUMN ${col} ${type}`);
+    } catch (e) {
+      if (!String(e).includes('duplicate column name')) throw e;
+    }
+  }
   const repoCols: Array<[string, string]> = [['new_subapp_paths', 'TEXT']];
   for (const [col, type] of repoCols) {
     try {

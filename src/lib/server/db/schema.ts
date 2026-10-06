@@ -14,6 +14,10 @@ export const apps = sqliteTable('apps', {
    *  / "run db push" — anything that has to be one-shot in front of the
    *  serve loop. Failure here aborts the start and surfaces in the mini-log. */
   prebuild_cmd: text('prebuild_cmd'),
+  /** JSON, nullable: what replaces this app's kind defaults in the governor
+   *  it runs under — see limits.ts for the keys. `{"govern": false}` runs it
+   *  bare. Set through PUT /api/apps/<id>/limits. */
+  limits: text('limits'),
   env_file: text('env_file'),
   healthcheck_url: text('healthcheck_url'),
   group_tag: text('group_tag'),
@@ -132,6 +136,12 @@ export const host_readings = sqliteTable('host_readings', {
   disk_total_gb: real('disk_total_gb'),
   disk_used_gb: real('disk_used_gb'),
   disk_avail_gb: real('disk_avail_gb'),
+
+  // Open files on the whole machine and the kernel's ceiling for them
+  // (macOS kern.num_files / kern.maxfiles; Linux /proc/sys/fs/file-nr).
+  // A process that leaks sockets shows here long before RAM does.
+  open_files: integer('open_files'),
+  open_files_max: integer('open_files_max'),
 
   // Network bytes-per-second per interface, deltaed from the previous sample.
   // Stored as a JSON object: { "<iface>": { "rx_bps": number, "tx_bps": number } }.

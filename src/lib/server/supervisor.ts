@@ -1,5 +1,5 @@
 import { execSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, createWriteStream, readdirSync, type WriteStream } from 'node:fs';
+import { existsSync, mkdirSync, createWriteStream, readdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { eq, isNull, and } from 'drizzle-orm';
@@ -7,6 +7,7 @@ import { db } from './db/index.js';
 import { apps, runs, events, log_chunks, type App, type Run } from './db/schema.js';
 import { pidAlive, pidInfo, listListeners, isLocalBind } from './prober.js';
 import { removeServeMapping } from './tailscale-serve.js';
+import { limitsFor, governorPath, governorArgs, describeLimits } from './limits.js';
 
 const LOG_ROOT = resolve(homedir(), '.berth-control/logs');
 
@@ -62,6 +63,102 @@ interface LiveProc {
 
 const live = new Map<string, LiveProc>(); // by app_id
 
+/** A governor line that says a limit acted: restarted, stopped, gave up, or
+ *  could not measure. Those are events, not only log text — the event log is
+ *  where someone looks for "why did it restart". */
+const GOVERNOR_EVENT = /^(\S+) \[governed:([^\]]+)\] (.*(?:— restarting it|— stopping it|Stopping\.|could not measure).*)$/;
+/** …and of those, the two that end the run: stopped as unused (the governor
+ *  exits 0), or given up on (it exits 1). */
+const GOVERNOR_IDLE = /— stopping it/;
+const GOVERNOR_GAVE_UP = /Stopping\./;
+
+/** Where a run's governors write what they do (the GOVERNED_LOG variable).
+ *
+ *  A file, and not the stderr pipe the line also goes to, for two reasons
+ *  found in review. The pipe dies with berth-control: after a restart the
+ *  re-attached governor is still acting and nothing would hear it. And a
+ *  runner in between rewrites it: turbo prefixes the line and moves it to
+ *  stdout. A governor inside a governor inherits the variable, so one file
+ *  holds every layer. */
+function governorLogPath(appId: string, runId: number) {
+  return resolve(LOG_ROOT, appId, `${runId}.governor.log`);
+}
+
+/** Copy what the run's governors have recorded into `events`. Safe to call
+ *  again and again: each line carries its own time, and a line already in
+ *  `events` (same app, time and text) is skipped — that is also what makes a
+ *  re-attach after a restart pick up exactly what was missed. Returns the
+ *  exit code of the run's own governor when its last such line says it ended
+ *  the run (0 unused, 1 gave up), otherwise null. */
+function mirrorGovernorLog(appId: string, runId: number): 0 | 1 | null {
+  let text = '';
+  try {
+    text = readFileSync(governorLogPath(appId, runId), 'utf8');
+  } catch {
+    return null; // no governor (bare app), or it has said nothing yet
+  }
+  let ended: 0 | 1 | null = null;
+  for (const line of text.split('\n')) {
+    const m = line.match(GOVERNOR_EVENT);
+    if (!m) continue;
+    const ts = new Date(m[1]);
+    if (Number.isNaN(ts.getTime())) continue;
+    const msg = `governor${m[2] === appId ? '' : ` (${m[2]})`}: ${m[3]}`.slice(0, 400);
+    // Only the run's OWN governor ends the run; one nested deeper stops its
+    // own command, and the layers above decide what that means.
+    if (m[2] === appId) ended = GOVERNOR_IDLE.test(m[3]) ? 0 : GOVERNOR_GAVE_UP.test(m[3]) ? 1 : null;
+    try {
+      const seen = db
+        .select({ id: events.id })
+        .from(events)
+        .where(and(eq(events.app_id, appId), eq(events.ts, ts), eq(events.msg, msg)))
+        .get();
+      if (!seen) db.insert(events).values({ app_id: appId, ts, level: 'warn', msg }).run();
+    } catch {
+      /* DB busy — the next pass catches up */
+    }
+  }
+  return ended;
+}
+
+let mirrorTimer: ReturnType<typeof setInterval> | null = null;
+/** Every 10 s, for every run this process knows. Started by the first start
+ *  or re-attach; idempotent. */
+function ensureGovernorMirror(): void {
+  if (mirrorTimer) return;
+  mirrorTimer = setInterval(() => {
+    for (const p of [...live.values()]) {
+      try {
+        mirrorGovernorLog(p.app_id, p.run_id);
+      } catch {
+        /* never let the record take the supervisor down */
+      }
+    }
+    // A re-attached run has no exit handler in this process, so its end was
+    // only noticed when a dashboard happened to be open (the state endpoint
+    // calls reapDead). Notice it here too.
+    try {
+      reapDead();
+    } catch {
+      /* same */
+    }
+  }, 10_000);
+  mirrorTimer.unref();
+}
+
+/** The Node that runs the governor. Not `process.execPath`: under Homebrew
+ *  that is the versioned keg (…/Cellar/node@22/22.23.1/bin/node), which a
+ *  `brew upgrade` deletes while this process keeps running. `argv0` is what
+ *  launchd was told to run (…/opt/node@22/bin/node), a link that survives.
+ *  Whichever exists; failing both, `node` from the child PATH — the governor
+ *  is plain JavaScript and any current Node runs it. */
+function governorNode(): string {
+  for (const candidate of [process.argv0, process.execPath]) {
+    if (candidate && candidate.startsWith('/') && existsSync(candidate)) return candidate;
+  }
+  return 'node';
+}
+
 const RING_CAP = 1000;
 function pushRing(buf: string[], s: string) {
   buf.push(s);
@@ -94,6 +191,26 @@ export async function startApp(
   if (!app.start_cmd) throw new Error(`No start_cmd configured for ${appId}`);
   if (!existsSync(app.project_path)) {
     throw new Error(`project_path missing: ${app.project_path}`);
+  }
+
+  // What this app runs under (limits.ts). Decided — and refused — before the
+  // prebuild, the port claim and the run row, so a refusal leaves no trace.
+  // A missing governor is an error and not a fallback: starting the app bare
+  // would be the unbounded process this exists to prevent, and nobody would
+  // be told.
+  const childKinds = db
+    .select({ kind: apps.kind })
+    .from(apps)
+    .where(eq(apps.parent_id, appId))
+    .all()
+    .map((r) => r.kind);
+  const limits = limitsFor(app, childKinds);
+  const governor = governorPath();
+  if (limits.govern && !existsSync(governor)) {
+    throw new Error(
+      `governor missing at ${governor} — not starting ${appId} without its limits ` +
+        `(restore tools/governed.mjs, or set this app's limits to {"govern": false})`
+    );
   }
 
   // Prebuild — runs synchronously before the spawn. Same shell, same cwd,
@@ -182,19 +299,56 @@ export async function startApp(
 
   const logPath = appLogPath(appId, runRow.id);
 
-  const child = spawn(app.start_cmd, {
-    cwd: app.project_path,
-    shell: '/bin/bash',
-    env: { ...process.env, PATH: childPathWithoutPinnedNode(), FORCE_COLOR: '0', CI: '' },
-    detached: true,
-    stdio: ['ignore', 'pipe', 'pipe']
+  // The governor is run by the Node berth-control itself runs on (an absolute
+  // path that certainly exists); what it starts resolves `node` through the
+  // child PATH below, like a bare start_cmd always has.
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, PATH: childPathWithoutPinnedNode(), FORCE_COLOR: '0', CI: '' };
+  // A bare app must not inherit a record file from berth-control's own environment.
+  delete childEnv.GOVERNED_LOG;
+  if (limits.govern) {
+    mkdirSync(resolve(LOG_ROOT, appId), { recursive: true });
+    childEnv.GOVERNED_LOG = governorLogPath(appId, runRow.id);
+    // A run starts with an empty record. Run ids restart with a new database
+    // while the logs directory stays, and an old file under the same id would
+    // be read as this run's history (found by a test that reset its database).
+    rmSync(childEnv.GOVERNED_LOG, { force: true });
+  }
+  const child = limits.govern
+    ? spawn(
+        governorNode(),
+        [governor, ...governorArgs(appId, limits), '--', '/bin/bash', '-c', app.start_cmd],
+        { cwd: app.project_path, env: childEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] }
+      )
+    : spawn(app.start_cmd, {
+        cwd: app.project_path,
+        shell: '/bin/bash',
+        env: childEnv,
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+  // A spawn that fails (the program is gone, or the machine is out of
+  // processes or files — the very conditions this exists for) reports it as
+  // an 'error' event a moment later. With no listener that event is an
+  // uncaught exception in the supervisor.
+  let spawnError: Error | null = null;
+  child.on('error', (err) => {
+    spawnError = err;
+    try {
+      db.insert(events)
+        .values({ app_id: appId, level: 'warn', msg: `spawn error: ${err.message}`.slice(0, 400) })
+        .run();
+    } catch {
+      /* */
+    }
   });
   if (!child.pid) {
     db.update(runs)
       .set({ stopped_at: new Date(), exit_code: -1 })
       .where(eq(runs.id, runRow.id))
       .run();
-    throw new Error(`spawn failed for ${appId}`);
+    // The reason arrives on the next tick; wait for it so the caller sees it.
+    await new Promise((r) => setTimeout(r, 50));
+    throw new Error(`spawn failed for ${appId}${spawnError ? `: ${(spawnError as Error).message}` : ''}`);
   }
   // Make the child its own process-group leader so SIGTERM hits children too.
   try {
@@ -252,6 +406,8 @@ export async function startApp(
   bind('stderr', child.stderr);
 
   child.on('exit', (code, signal) => {
+    // What its governors said last, before the line that says it is gone.
+    mirrorGovernorLog(appId, proc.run_id);
     db.update(runs)
       .set({ stopped_at: new Date(), exit_code: code ?? (signal ? -1 : null) })
       .where(eq(runs.id, proc.run_id))
@@ -268,13 +424,19 @@ export async function startApp(
   });
   // Detach the child from our event loop so Berth itself can shut down without orphaning it.
   child.unref();
+  ensureGovernorMirror();
 
   db.update(runs)
     .set({ pid: child.pid, pgid, log_path: logPath })
     .where(eq(runs.id, runRow.id))
     .run();
   db.insert(events)
-    .values({ app_id: appId, user_login: userLogin ?? null, level: 'info', msg: `start (pid ${child.pid})` })
+    .values({
+      app_id: appId,
+      user_login: userLogin ?? null,
+      level: 'info',
+      msg: `start (pid ${child.pid}, ${describeLimits(limits)})`
+    })
     .run();
 
   // If the app declares a port, wait for it to actually appear on loopback
@@ -771,12 +933,22 @@ export function reattachOnBoot() {
       db.insert(events)
         .values({ app_id: r.app_id, level: 'info', msg: `reattached on boot (pid ${r.pid})` })
         .run();
+      mirrorGovernorLog(r.app_id, r.id);
+      ensureGovernorMirror();
     } else {
+      // Its governor may have said why, while nobody was listening.
+      const byGovernor = mirrorGovernorLog(r.app_id, r.id);
       db.update(runs)
-        .set({ stopped_at: new Date(), exit_code: -1 })
+        .set({ stopped_at: new Date(), exit_code: byGovernor ?? -1 })
         .where(eq(runs.id, r.id))
         .run();
-      db.insert(events).values({ app_id: r.app_id, level: 'warn', msg: 'died while berth was down' }).run();
+      db.insert(events)
+        .values({
+          app_id: r.app_id,
+          level: 'warn',
+          msg: byGovernor !== null ? 'ended by its governor while berth was down (see the line above)' : 'died while berth was down'
+        })
+        .run();
       // Process is gone but its tailnet mapping persists — release it so the
       // next start doesn't trip vite's EADDRINUSE preflight.
       releaseTailnetMapping(r.app_id).catch(() => {});
@@ -823,7 +995,13 @@ export function reapDead() {
         .where(and(eq(runs.app_id, k), isNull(runs.stopped_at)))
         .get();
       if (open) {
-        db.update(runs).set({ stopped_at: new Date(), exit_code: -1 }).where(eq(runs.id, open.id)).run();
+        // A re-attached run has no exit handler here; its governor's file
+        // still says what happened to it.
+        const byGovernor = mirrorGovernorLog(k, open.id);
+        db.update(runs)
+          .set({ stopped_at: new Date(), exit_code: byGovernor ?? -1 })
+          .where(eq(runs.id, open.id))
+          .run();
         // Without this, an externally-killed app dies SILENTLY (no exit
         // event, no stop event). The user then sees the dashboard go red
         // and has no idea why. Reap is the catch-all for any death that
@@ -833,7 +1011,9 @@ export function reapDead() {
           .values({
             app_id: k,
             level: 'warn',
-            msg: `reaped: pid ${v.pid} died outside berth's spawn (no exit handler fired) — likely SIGKILL or berth restarted`
+            msg: byGovernor !== null
+              ? `reaped: pid ${v.pid} was ended by its governor (see the line above)`
+              : `reaped: pid ${v.pid} died outside berth's spawn (no exit handler fired) — likely SIGKILL or berth restarted`
           })
           .run();
       }
