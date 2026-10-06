@@ -304,7 +304,17 @@ export async function probeHealth(url: string): Promise<HealthResult> {
   const t = setTimeout(() => ctl.abort(), 2000);
   try {
     const r = await fetch(url, { signal: ctl.signal, redirect: 'manual' });
-    return { ok: r.status < 500, status: r.status, latencyMs: Math.round(performance.now() - started) };
+    const result = { ok: r.status < 500, status: r.status, latencyMs: Math.round(performance.now() - started) };
+    // Only the status is wanted, but an unread body keeps its socket until
+    // the garbage collector reaches the Response. Measured on Node 22: 20
+    // probes of a 300 KB page held 20 sockets, still open after the server
+    // had closed its end. Cancelling the body releases the socket now.
+    try {
+      await r.body?.cancel();
+    } catch {
+      /* already closed */
+    }
+    return result;
   } catch (e: unknown) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   } finally {

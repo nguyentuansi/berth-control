@@ -49,6 +49,9 @@ export interface ProxyOptions {
 
 export class HostRewriteProxy {
   private server: ReturnType<typeof createServer> | null = null;
+  /** Every client connection this proxy has accepted and not yet seen close —
+   *  plain requests and upgraded (WebSocket) ones alike. `stop()` needs them. */
+  private sockets = new Set<Socket>();
   private listenPort: number = 0;
   private rewriteHost: string;
 
@@ -60,6 +63,10 @@ export class HostRewriteProxy {
   async start(): Promise<number> {
     this.server = createServer((req, res) => this.handleHttp(req, res));
     this.server.on('upgrade', (req, socket, head) => this.handleUpgrade(req, socket as Socket, head));
+    this.server.on('connection', (socket: Socket) => {
+      this.sockets.add(socket);
+      socket.on('close', () => this.sockets.delete(socket));
+    });
     // A bare 'error' listener on the server itself keeps EADDRINUSE / EACCES
     // from crashing the main process when something is squatting on an
     // ephemeral port we picked.
@@ -86,12 +93,23 @@ export class HostRewriteProxy {
     });
   }
 
-  /** Stop the proxy and free its port. Idempotent. */
+  /** Stop the proxy, close its clients and free its port. Idempotent.
+   *
+   *  `close()` alone only stops accepting: its callback waits for every
+   *  connection to end by itself, and a browser tab with an HMR WebSocket
+   *  open through this proxy never does. berth-control's shutdown awaits this
+   *  method, so on 2026-10-06 a SIGTERM left the daemon alive for good — no
+   *  listener on :5202, and launchd not restarting a process that had not
+   *  exited. A stopped proxy has nothing to forward to; its clients are
+   *  closed, and they reconnect to whatever replaces it. */
   async stop(): Promise<void> {
     if (!this.server) return;
     const s = this.server;
     this.server = null;
-    await new Promise<void>((resolve) => s.close(() => resolve()));
+    const closed = new Promise<void>((resolve) => s.close(() => resolve()));
+    for (const socket of this.sockets) socket.destroy();
+    this.sockets.clear();
+    await closed;
   }
 
   /** The port the proxy is currently listening on. 0 before `start()`. */
@@ -128,6 +146,14 @@ export class HostRewriteProxy {
         // tug-of-war by writing only what we got from upstream.
         res.writeHead(proxyRes.statusCode ?? 502, proxyRes.statusMessage, proxyRes.headers);
         proxyRes.pipe(res);
+        // The upstream went away mid-response (the dev server restarted).
+        // End the client's side too: measured without this, the client's
+        // connection stayed open here waiting for a response that would
+        // never finish.
+        proxyRes.on('error', () => res.destroy());
+        proxyRes.on('close', () => {
+          if (!proxyRes.complete) res.destroy();
+        });
       }
     );
 
@@ -148,6 +174,15 @@ export class HostRewriteProxy {
     // Client cancellation — abort the upstream request so we don't leak
     // sockets if the browser navigated away mid-load.
     req.on('aborted', () => proxyReq.destroy());
+    // …and the same once the response has started. `aborted` only fires while
+    // the request is still arriving; a client that leaves mid-RESPONSE closes
+    // `res` instead. Measured before this line: 10 clients abandoning a
+    // streamed response left 10 upstream sockets open for the life of the
+    // process — `pipe` stops reading from upstream, so nothing ever notices
+    // that socket again, and the garbage collector never frees it.
+    res.on('close', () => {
+      if (!res.writableFinished) proxyReq.destroy();
+    });
 
     req.pipe(proxyReq);
   }
@@ -166,6 +201,21 @@ export class HostRewriteProxy {
     };
     targetSocket.on('error', cleanup);
     clientSocket.on('error', cleanup);
+    // Either side closing ends the bridge.
+    targetSocket.on('close', cleanup);
+    clientSocket.on('close', cleanup);
+    // So does either side saying it is done. `pipe` answers an `end` by
+    // half-closing the other socket, and the client socket (it comes from an
+    // http server, so `allowHalfOpen` is on) then waits for a peer that may
+    // never close: measured, 10 clients leaving left 10 upstream sockets in
+    // FIN_WAIT_2 until the dev server itself went away. A WebSocket never
+    // half-closes, so finish what is queued and close both.
+    const finish = () => {
+      targetSocket.destroySoon();
+      clientSocket.destroySoon();
+    };
+    targetSocket.on('end', finish);
+    clientSocket.on('end', finish);
 
     // Same happy-eyeballs reasoning as handleHttp — vite HMR is over WS,
     // and a IPv6-only-bound dev server would otherwise refuse our v4 dial.
