@@ -1,5 +1,18 @@
 import { execSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, createWriteStream, readdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
+import {
+  closeSync,
+  createWriteStream,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  writeFileSync,
+  type WriteStream
+} from 'node:fs';
 import { homedir, uptime } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { eq, isNull, and } from 'drizzle-orm';
@@ -57,6 +70,8 @@ interface LiveProc {
   pgid: number | null;
   child?: ChildProcess;        // present when we own the spawn (not just re-attached)
   logStream?: WriteStream;
+  /** Follows the run's .stdout/.stderr files; see followOutput. */
+  tail?: OutputTail;
   ringStdout: string[];
   ringStderr: string[];
   startedAt: number;
@@ -196,6 +211,136 @@ function appLogPath(appId: string, runId: number) {
   const dir = resolve(LOG_ROOT, appId);
   mkdirSync(dir, { recursive: true });
   return resolve(dir, `${runId}.log`);
+}
+
+/** Where a run's stdout and stderr go, and how far berth-control has read them.
+ *
+ *  Files, not pipes. A pipe's reading end dies with berth-control, and the
+ *  governor then drops the app's output for the rest of the run (it keeps the
+ *  app running and governed, by design). Measured 2026-11-30: muse2api's
+ *  152.log ended at the 13:48 restart of berth-control, and the task failures
+ *  of 14:03 and 14:11 were written nowhere. A file outlives this process: the
+ *  next one reads on from `.pos`. Same reasoning as governorLogPath. */
+function outputPaths(appId: string, runId: number) {
+  const base = resolve(LOG_ROOT, appId, String(runId));
+  return { stdout: `${base}.stdout`, stderr: `${base}.stderr`, pos: `${base}.pos` };
+}
+
+const TAIL_EVERY_MS = 300;
+/** A line with no newline longer than this is passed on as it is. */
+const TAIL_MAX_LINE = 65_536;
+/** At most this much is read per stream and pass, so catching up on a big
+ *  file after a restart is spread over passes. */
+const TAIL_MAX_READ = 1 << 20;
+
+interface OutputTail {
+  timer: ReturnType<typeof setInterval>;
+  /** Pass on what is new; `final` also passes on a last line with no newline. */
+  drain: (final: boolean) => void;
+}
+
+/** What becomes of each line an app writes: the ring, `log_chunks` (the
+ *  dashboard's log view) and `<run>.log`. */
+function lineSink(proc: LiveProc) {
+  return (stream: 'stdout' | 'stderr', line: string) => {
+    const trimmed = line.replace(/\r?\n$/, '');
+    if (!trimmed) return;
+    const buf = stream === 'stdout' ? proc.ringStdout : proc.ringStderr;
+    pushRing(buf, trimmed);
+    try {
+      db.insert(log_chunks)
+        .values({ run_id: proc.run_id, ts: new Date(), stream, line: trimmed })
+        .run();
+    } catch {
+      /* swallow — DB might be locked during dev reload */
+    }
+    proc.logStream?.write(line);
+  };
+}
+
+/** Follow a run's .stdout and .stderr files from where `.pos` says the last
+ *  reader stopped. Every TAIL_EVERY_MS: stdout's complete lines, then
+ *  stderr's. Lines caught up after a restart carry the time they were read. */
+function followOutput(proc: LiveProc, paths: ReturnType<typeof outputPaths>): OutputTail {
+  const sink = lineSink(proc);
+  const pos = { stdout: 0, stderr: 0 };
+  try {
+    const saved = JSON.parse(readFileSync(paths.pos, 'utf8'));
+    if (Number.isFinite(saved?.stdout)) pos.stdout = saved.stdout;
+    if (Number.isFinite(saved?.stderr)) pos.stderr = saved.stderr;
+  } catch {
+    /* nothing read yet */
+  }
+  const readNew = (stream: 'stdout' | 'stderr', final: boolean): boolean => {
+    let fd: number;
+    try {
+      fd = openSync(paths[stream], 'r');
+    } catch {
+      return false;
+    }
+    try {
+      const size = fstatSync(fd).size;
+      if (size < pos[stream]) pos[stream] = 0; // the file was cut short: read it again
+      if (size === pos[stream]) return false;
+      const buf = Buffer.alloc(Math.min(size - pos[stream], TAIL_MAX_READ));
+      const n = readSync(fd, buf, 0, buf.length, pos[stream]);
+      let done = 0;
+      for (let nl = buf.indexOf(0x0a); nl >= 0 && nl < n; nl = buf.indexOf(0x0a, done)) {
+        sink(stream, buf.toString('utf8', done, nl + 1));
+        done = nl + 1;
+      }
+      const rest = n - done;
+      if (rest > 0 && ((final && pos[stream] + n === size) || rest > TAIL_MAX_LINE)) {
+        sink(stream, buf.toString('utf8', done, n) + '\n');
+        done = n;
+      }
+      pos[stream] += done;
+      return done > 0;
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const drain = (final: boolean) => {
+    let moved = false;
+    // A final pass reads to the end, past TAIL_MAX_READ.
+    do {
+      const a = readNew('stdout', final);
+      const b = readNew('stderr', final);
+      if (!a && !b) break;
+      moved = true;
+    } while (final);
+    if (moved) {
+      try {
+        writeFileSync(paths.pos, JSON.stringify(pos));
+      } catch {
+        /* the next pass writes it */
+      }
+    }
+  };
+  const timer = setInterval(() => {
+    try {
+      drain(false);
+    } catch {
+      /* never let the record take the supervisor down */
+    }
+  }, TAIL_EVERY_MS);
+  timer.unref();
+  return { timer, drain };
+}
+
+/** The run ended: pass on what is left, including a last line with no
+ *  newline, and stop following. Idempotent. */
+function stopFollowing(proc: LiveProc | undefined): void {
+  if (!proc?.tail) return;
+  const tail = proc.tail;
+  proc.tail = undefined;
+  clearInterval(tail.timer);
+  try {
+    tail.drain(true);
+  } catch {
+    /* */
+  }
+  proc.logStream?.end();
 }
 
 function getApp(id: string): App | undefined {
@@ -340,19 +485,34 @@ export async function startApp(
     // be read as this run's history (found by a test that reset its database).
     rmSync(childEnv.GOVERNED_LOG, { force: true });
   }
-  const child = limits.govern
-    ? spawn(
-        governorNode(),
-        [governor, ...governorArgs(appId, limits), '--', '/bin/bash', '-c', app.start_cmd],
-        { cwd: app.project_path, env: childEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] }
-      )
-    : spawn(app.start_cmd, {
-        cwd: app.project_path,
-        shell: '/bin/bash',
-        env: childEnv,
-        detached: true,
-        stdio: ['ignore', 'pipe', 'pipe']
-      });
+  // stdout and stderr go to files, not pipes: see outputPaths. Not a
+  // terminal, so a governor still passes the command's output through itself
+  // (and sees it, for its idle stop). A reused run id starts empty, as the
+  // governor's record does.
+  const output = outputPaths(appId, runRow.id);
+  for (const f of Object.values(output)) rmSync(f, { force: true });
+  const outFd = openSync(output.stdout, 'a');
+  const errFd = openSync(output.stderr, 'a');
+  let child: ChildProcess;
+  try {
+    child = limits.govern
+      ? spawn(
+          governorNode(),
+          [governor, ...governorArgs(appId, limits), '--', '/bin/bash', '-c', app.start_cmd],
+          { cwd: app.project_path, env: childEnv, detached: true, stdio: ['ignore', outFd, errFd] }
+        )
+      : spawn(app.start_cmd, {
+          cwd: app.project_path,
+          shell: '/bin/bash',
+          env: childEnv,
+          detached: true,
+          stdio: ['ignore', outFd, errFd]
+        });
+  } finally {
+    // The child has its own copies.
+    closeSync(outFd);
+    closeSync(errFd);
+  }
   // A spawn that fails (the program is gone, or the machine is out of
   // processes or files — the very conditions this exists for) reports it as
   // an 'error' event a moment later. With no listener that event is an
@@ -398,39 +558,7 @@ export async function startApp(
     startedAt: Date.now()
   };
   live.set(appId, proc);
-
-  const onLine = (stream: 'stdout' | 'stderr', line: string) => {
-    const trimmed = line.replace(/\r?\n$/, '');
-    if (!trimmed) return;
-    const buf = stream === 'stdout' ? proc.ringStdout : proc.ringStderr;
-    pushRing(buf, trimmed);
-    try {
-      db.insert(log_chunks)
-        .values({ run_id: proc.run_id, ts: new Date(), stream, line: trimmed })
-        .run();
-    } catch {
-      /* swallow — DB might be locked during dev reload */
-    }
-    logStream.write(line);
-  };
-  const bind = (stream: 'stdout' | 'stderr', src: NodeJS.ReadableStream | null) => {
-    if (!src) return;
-    let buffer = '';
-    src.setEncoding('utf8');
-    src.on('data', (chunk: string) => {
-      buffer += chunk;
-      let nl;
-      while ((nl = buffer.indexOf('\n')) >= 0) {
-        onLine(stream, buffer.slice(0, nl + 1));
-        buffer = buffer.slice(nl + 1);
-      }
-    });
-    src.on('end', () => {
-      if (buffer) onLine(stream, buffer + '\n');
-    });
-  };
-  bind('stdout', child.stdout);
-  bind('stderr', child.stderr);
+  proc.tail = followOutput(proc, output);
 
   child.on('exit', (code, signal) => {
     if (shuttingDown) return; // see noteShutdown
@@ -447,7 +575,7 @@ export async function startApp(
         msg: `exit ${code ?? signal ?? '?'}`
       })
       .run();
-    logStream?.end();
+    stopFollowing(proc); // also ends logStream
     if (live.get(appId)?.run_id === proc.run_id) live.delete(appId);
   });
   // Detach the child from our event loop so Berth itself can shut down without orphaning it.
@@ -878,6 +1006,7 @@ async function killByPid(
       .where(eq(runs.id, runId))
       .run();
   }
+  if (live.get(appId)?.run_id === runId) stopFollowing(live.get(appId));
   live.delete(appId);
   return { stopped: true };
 }
@@ -973,7 +1102,7 @@ export function reattachOnBoot(): BootRecovery {
   for (const r of open) {
     const diedWithMachine = r.started_at.getTime() < bootTime;
     if (!diedWithMachine && pidAlive(r.pid)) {
-      live.set(r.app_id, {
+      const proc: LiveProc = {
         app_id: r.app_id,
         run_id: r.id,
         pid: r.pid,
@@ -981,7 +1110,16 @@ export function reattachOnBoot(): BootRecovery {
         ringStdout: [],
         ringStderr: [],
         startedAt: r.started_at.getTime()
-      });
+      };
+      live.set(r.app_id, proc);
+      // Read on where the last berth-control stopped, catching up on what
+      // the app wrote meanwhile. A run started before its output went to
+      // files has none: its output after a restart is still lost.
+      const output = outputPaths(r.app_id, r.id);
+      if (existsSync(output.stdout)) {
+        proc.logStream = createWriteStream(r.log_path ?? appLogPath(r.app_id, r.id), { flags: 'a' });
+        proc.tail = followOutput(proc, output);
+      }
       db.insert(events)
         .values({ app_id: r.app_id, level: 'info', msg: `reattached on boot (pid ${r.pid})` })
         .run();
@@ -1171,6 +1309,7 @@ export function ringFor(appId: string): { stdout: string[]; stderr: string[] } |
 export function reapDead() {
   for (const [k, v] of live) {
     if (!pidAlive(v.pid)) {
+      stopFollowing(v);
       live.delete(k);
       const open = db
         .select()
