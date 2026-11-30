@@ -28,7 +28,15 @@ Port 5202 is berth-control's default; demo mode uses 5203. Both are claimed in y
 
 1. `ensureSchema()` — idempotent `CREATE TABLE IF NOT EXISTS` in `src/lib/server/db/migrate.ts`. This is the runtime path; `db:push` is dev-only.
 2. If `BERTH_CONTROL_DEMO=1`: skip the next two steps.
-3. `reattachOnBoot()` — scans `runs` rows with `stopped_at IS NULL`, checks `pidAlive`, and re-claims the in-memory `Map` in `supervisor.ts`. Survives Vite HMR because PIDs are persisted.
+3. `reattachOnBoot()` — scans `runs` rows with `stopped_at IS NULL`, checks `pidAlive`, and re-claims the in-memory `Map` in `supervisor.ts`. Survives Vite HMR because PIDs are persisted. An open run that started before the machine booted (`os.uptime()`) died with the machine: it is closed ("stopped when the machine restarted") without trusting its pid, which after a reboot may be another process's.
+   Then `recoverAfterBoot()` runs in the background, one step at a time:
+   - It releases the dead runs' tailnet mappings.
+   - It repairs the live apps' Host-rewrite proxies (`reattachProxiesOnBoot`).
+   - It starts again every app the machine's restart stopped. If the app's port was published before the boot, it publishes the tailnet address again.
+
+   The exception is a run its governor ended (idle stop, gave up), which stays stopped. Why: on 2026-11-23 a macOS update restarted the machine at midnight, and every app stayed down for 39 hours until someone noticed. The steps are not run side by side because `tailscale serve` refuses a change while another is in flight. While berth-control is shutting down, a child's exit is not recorded (`noteShutdown`), so a machine shutdown leaves the runs open for the next boot.
+
+   **No tailnet step runs before tailscaled is `Running`** (`tailscale status --json`, `BackendState`). Before that its serve config is not loaded: `tailscale serve status` answers "No serve config" with exit 0, and a change fails with "unexpected state: NoState". On 2026-11-29, after a power cut, the boot read that 3 s after tailscaled started and took it as "nothing is published". muse2api was started again, but no address was repaired or republished, and its tailnet URL answered 502 for 24 hours. If tailscale is not running after 2 min (`TAILSCALE_BOOT_WAIT_MS`), the apps start anyway with a warn event, and the tailnet steps follow once it runs, for up to 24 h. With no tailscale CLI, the apps start at once.
 4. `importPortsMd()` — parses `~/PORTS.md` (or `BERTH_CONTROL_PORTS_MD`) into the `apps` table.
 5. `startSelfLimit()` — berth-control bounds itself (see "Limits" below).
 

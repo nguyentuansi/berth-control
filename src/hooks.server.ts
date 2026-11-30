@@ -1,8 +1,7 @@
 import type { Handle, ServerInit } from '@sveltejs/kit';
 import { building } from '$app/environment';
 import { ensureSchema } from '$lib/server/db/migrate.js';
-import { reattachOnBoot } from '$lib/server/supervisor.js';
-import { reattachProxiesOnBoot } from '$lib/server/tailscale-serve.js';
+import { noteShutdown, reattachOnBoot, recoverAfterBoot } from '$lib/server/supervisor.js';
 import { importPortsMd } from '$lib/server/ports-md.js';
 import { identify } from '$lib/server/tailscale.js';
 import { isDemoMode } from '$lib/server/demo.js';
@@ -94,6 +93,9 @@ let shuttingDown = false;
 async function gracefulShutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
+  // From here a child's exit is not recorded: when this is the machine
+  // shutting down, the next boot must find the runs open and start them again.
+  noteShutdown();
   console.log(`[berth] ${signal} — shutting down …`);
   // Whatever happens below, be gone in 5 s. This timer used to be set only
   // after the awaits further down, so an await that never came back (a proxy
@@ -131,15 +133,17 @@ function bootOnce() {
     console.log('[berth] ready on http://127.0.0.1:5202 (demo)');
     return;
   }
-  reattachOnBoot();
-  // Repair Host-rewrite proxies for any tailscale serve mapping that's
-  // pointing at a dead 127.0.0.1:<proxyPort>. Mappings survive berth
-  // restarts in tailscaled's config but the in-memory proxy registry
-  // doesn't, so without this step every tailnet URL is broken until the
-  // user manually republishes. Fire-and-forget — boot continues even if
-  // tailscale CLI isn't available (linux non-operator, tailscaled down).
-  void reattachProxiesOnBoot().catch((e) => {
-    console.warn('[tailscale] reattachProxiesOnBoot crashed:', e);
+  const recovery = reattachOnBoot();
+  // Then, in the background and one step at a time, once tailscaled runs:
+  // release the dead runs' tailnet mappings; repair the Host-rewrite proxies
+  // of the live apps' mappings (mappings survive berth restarts in
+  // tailscaled's config, the in-memory proxy registry doesn't, so without
+  // this every tailnet URL is broken until the user republishes); and start
+  // again the apps the machine's restart stopped, with their tailnet address.
+  // A tailscale that is not running yet delays the apps by 2 min at most;
+  // without a tailscale CLI they start at once.
+  void recoverAfterBoot(recovery).catch((e) => {
+    console.warn('[berth] recoverAfterBoot crashed:', e);
   });
   try {
     const r = importPortsMd();

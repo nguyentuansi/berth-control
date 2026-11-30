@@ -38,6 +38,23 @@ export async function getServeStatus(maxAgeMs = 5000): Promise<ServeStatus> {
   return cache;
 }
 
+/** tailscaled's BackendState ("Running", "Starting", "NoState", "NeedsLogin",
+ *  …), 'missing' when this machine has no tailscale CLI, or null when
+ *  tailscaled did not answer. Until it is "Running" its serve config is not
+ *  loaded (tailscale 1.98.5, `reloadServeConfigLocked`: none until the node
+ *  has its identity from the control server), so `tailscale serve status`
+ *  answers "No serve config" with exit 0, and a change fails with
+ *  "unexpected state: NoState". */
+export async function getBackendState(): Promise<string | null> {
+  try {
+    const { stdout } = await exec('tailscale', ['status', '--json', '--peers=false'], { timeout: 4000 });
+    const state = JSON.parse(stdout)?.BackendState;
+    return typeof state === 'string' ? state : null;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'missing' : null;
+  }
+}
+
 export function parseServeStatus(stdout: string): {
   mappings: TailscaleMapping[];
   host: string | null;

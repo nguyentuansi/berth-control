@@ -1,12 +1,12 @@
 import { execSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, createWriteStream, readdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, uptime } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { eq, isNull, and } from 'drizzle-orm';
 import { db } from './db/index.js';
 import { apps, runs, events, log_chunks, type App, type Run } from './db/schema.js';
 import { pidAlive, pidInfo, listListeners, isLocalBind } from './prober.js';
-import { removeServeMapping } from './tailscale-serve.js';
+import { addServeMapping, getBackendState, getServeStatus, reattachProxiesOnBoot, removeServeMapping } from './tailscale-serve.js';
 import { limitsFor, governorPath, governorArgs, describeLimits } from './limits.js';
 import { broadcastNotification } from './monitor/web-push.js';
 
@@ -63,6 +63,16 @@ interface LiveProc {
 }
 
 const live = new Map<string, LiveProc>(); // by app_id
+
+/** Set once berth-control has been told to stop (SIGTERM/SIGINT). From then
+ *  on a child's exit is not recorded: when the machine shuts down, macOS stops
+ *  the apps too, and a run closed here would read at the next boot as stopped
+ *  on purpose instead of as one to start again (`reattachOnBoot`). Any other
+ *  stop of berth-control leaves the apps running, so nothing is lost. */
+let shuttingDown = false;
+export function noteShutdown(): void {
+  shuttingDown = true;
+}
 
 /** A governor line that says a limit acted: restarted, stopped, gave up, or
  *  could not measure. Those are events, not only log text — the event log is
@@ -423,6 +433,7 @@ export async function startApp(
   bind('stderr', child.stderr);
 
   child.on('exit', (code, signal) => {
+    if (shuttingDown) return; // see noteShutdown
     // What its governors said last, before the line that says it is gone.
     mirrorGovernorLog(appId, proc.run_id);
     db.update(runs)
@@ -933,11 +944,35 @@ export async function restartApp(appId: string, userLogin?: string | null) {
   return startApp(appId, userLogin);
 }
 
-/** Re-attach to processes that survived a Berth restart. */
-export function reattachOnBoot() {
-  const open = db.select().from(runs).where(isNull(runs.stopped_at)).all();
+/** What `reattachOnBoot` found, for `recoverAfterBoot` to act on. */
+export interface BootRecovery {
+  /** Apps whose open run was found dead: their tailnet mapping is released. */
+  dead: string[];
+  /** Apps that were running when the machine went down, to be started again. Oldest run first. */
+  restart: { appId: string; runId: number }[];
+}
+
+/** When the machine last booted, in ms since the epoch. */
+function machineBootTime(): number {
+  return Date.now() - uptime() * 1000;
+}
+
+/** Re-attach to processes that survived a Berth restart, and close the runs
+ *  that did not.
+ *
+ *  An open run that began before the machine booted died with the machine
+ *  (measured 2026-11-23: a macOS update restarted it at midnight, and every
+ *  app stayed down until someone noticed, 39 hours later). Its pid is not
+ *  even looked at: after a reboot that number may belong to anything. Such an
+ *  app is returned in `restart`, unless its governor's log says the governor
+ *  itself ended it (stopped as unused, or gave up) — that stop was meant. */
+export function reattachOnBoot(): BootRecovery {
+  const recovery: BootRecovery = { dead: [], restart: [] };
+  const bootTime = machineBootTime();
+  const open = db.select().from(runs).where(isNull(runs.stopped_at)).orderBy(runs.started_at).all();
   for (const r of open) {
-    if (pidAlive(r.pid)) {
+    const diedWithMachine = r.started_at.getTime() < bootTime;
+    if (!diedWithMachine && pidAlive(r.pid)) {
       live.set(r.app_id, {
         app_id: r.app_id,
         run_id: r.id,
@@ -963,12 +998,142 @@ export function reattachOnBoot() {
         .values({
           app_id: r.app_id,
           level: 'warn',
-          msg: byGovernor !== null ? 'ended by its governor while berth was down (see the line above)' : 'died while berth was down'
+          msg:
+            byGovernor !== null
+              ? 'ended by its governor while berth was down (see the line above)'
+              : diedWithMachine
+                ? 'stopped when the machine restarted'
+                : 'died while berth was down'
         })
         .run();
-      // Process is gone but its tailnet mapping persists — release it so the
-      // next start doesn't trip vite's EADDRINUSE preflight.
-      releaseTailnetMapping(r.app_id).catch(() => {});
+      // Process is gone but its tailnet mapping persists — recoverAfterBoot
+      // releases it, so the next start doesn't trip vite's EADDRINUSE preflight.
+      if (!recovery.dead.includes(r.app_id)) recovery.dead.push(r.app_id);
+      if (diedWithMachine && byGovernor === null && !recovery.restart.some((x) => x.appId === r.app_id)) {
+        recovery.restart.push({ appId: r.app_id, runId: r.id });
+      }
+    }
+  }
+  return recovery;
+}
+
+/** How long the boot waits for tailscale to run before it starts the apps
+ *  anyway, and how long it then goes on waiting to repair the tailnet. */
+const TAILSCALE_BOOT_WAIT_MS = 2 * 60_000;
+const TAILSCALE_LATE_WAIT_MS = 24 * 3600_000;
+
+/** Wait (bounded) until tailscaled is "Running". Before that its serve config
+ *  is not loaded (see getBackendState): on 2026-11-29, after a power cut, the
+ *  boot read "No serve config" 3 s after tailscaled started, took that as
+ *  "nothing is published", and left every tailnet address on a dead proxy. */
+async function tailscaleRunning(
+  timeoutMs: number,
+  everyMs: number
+): Promise<{ result: 'running' | 'missing' | 'timeout'; last: string | null }> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const last = await getBackendState();
+    if (last === 'Running') return { result: 'running', last };
+    if (last === 'missing') return { result: 'missing', last };
+    if (Date.now() >= deadline) return { result: 'timeout', last };
+    await new Promise((r) => setTimeout(r, everyMs));
+  }
+}
+
+/** The boot's tailnet steps, once tailscale runs: read which ports are
+ *  published (before anything is released), release the dead runs'
+ *  mappings, repair the Host-rewrite proxies of the rest. Returns the ports
+ *  that were published. */
+async function tailnetAfterBoot(dead: string[]): Promise<Set<number>> {
+  const published = new Set<number>();
+  const status = await getServeStatus(0);
+  if (status.available) {
+    for (const m of status.mappings) published.add(m.tailscalePort);
+  } else {
+    console.warn('[tailscale] serve status did not answer although tailscale runs; no tailnet address is published again');
+  }
+  for (const appId of dead) {
+    await releaseTailnetMapping(appId);
+  }
+  try {
+    await reattachProxiesOnBoot();
+  } catch (e) {
+    console.warn('[tailscale] reattachProxiesOnBoot crashed:', e);
+  }
+  return published;
+}
+
+/** The rest of the boot, after `reattachOnBoot`: release the dead runs'
+ *  tailnet mappings, repair the live apps' Host-rewrite proxies, then start
+ *  again the apps the machine's restart stopped and publish their tailnet
+ *  address again if they had one.
+ *
+ *  Nothing touches tailscale before tailscaled runs. If it is not running
+ *  within TAILSCALE_BOOT_WAIT_MS (after a power cut the router and the
+ *  internet come back late), the apps start first and the tailnet steps
+ *  follow once it runs. Before it runs it holds no serve ports, so an app
+ *  started then cannot collide with a stale mapping.
+ *
+ *  One step after another, never side by side: `tailscale serve` refuses a
+ *  change while another is in flight ("Another client is changing the serve
+ *  config"), which is what the release used to hit when it ran in the
+ *  background next to the repair. */
+export async function recoverAfterBoot(recovery: BootRecovery): Promise<void> {
+  let ts = await tailscaleRunning(TAILSCALE_BOOT_WAIT_MS, 2_000);
+  let published: Set<number> | null = null;
+  if (ts.result === 'running') {
+    published = await tailnetAfterBoot(recovery.dead);
+  } else if (ts.result === 'timeout') {
+    db.insert(events)
+      .values({
+        level: 'warn',
+        msg: `tailscale was not running ${TAILSCALE_BOOT_WAIT_MS / 60_000} min after boot (state ${ts.last ?? 'no answer'}); apps start now, their tailnet addresses once it runs`
+      })
+      .run();
+  }
+  const started: string[] = [];
+  for (const { appId, runId } of recovery.restart) {
+    try {
+      await startApp(appId, null);
+      db.insert(events)
+        .values({ app_id: appId, level: 'info', msg: `started again after the machine restarted (run ${runId})` })
+        .run();
+      started.push(appId);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      db.insert(events)
+        .values({ app_id: appId, level: 'warn', msg: `could not start again after the machine restarted: ${msg}`.slice(0, 400) })
+        .run();
+    }
+  }
+  if (ts.result === 'timeout') {
+    ts = await tailscaleRunning(TAILSCALE_LATE_WAIT_MS, 10_000);
+    if (ts.result !== 'running') {
+      db.insert(events)
+        .values({
+          level: 'warn',
+          msg: `tailscale was not running ${TAILSCALE_LATE_WAIT_MS / 3600_000} h after boot; tailnet addresses were not repaired, publish them again from the dashboard`
+        })
+        .run();
+      return;
+    }
+    console.log('[tailscale] running now; repairing the tailnet addresses after boot');
+    published = await tailnetAfterBoot(recovery.dead);
+  }
+  if (!published) return;
+  for (const appId of started) {
+    const port = getApp(appId)?.port;
+    if (!port || !published.has(port)) continue;
+    try {
+      await addServeMapping(port);
+      db.insert(events)
+        .values({ app_id: appId, level: 'info', msg: `tailnet address published again on :${port}` })
+        .run();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      db.insert(events)
+        .values({ app_id: appId, level: 'warn', msg: `could not publish the tailnet address again on :${port}: ${msg}`.slice(0, 400) })
+        .run();
     }
   }
 }
