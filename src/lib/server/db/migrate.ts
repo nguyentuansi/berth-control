@@ -17,6 +17,7 @@ export function ensureSchema() {
       stop_cmd TEXT,
       env_file TEXT,
       healthcheck_url TEXT,
+      rewrite_host TEXT,
       group_tag TEXT,
       hidden INTEGER NOT NULL DEFAULT 0,
       notes TEXT,
@@ -218,7 +219,8 @@ export function ensureSchema() {
     ['parent_id', 'TEXT'],
     ['is_monorepo', 'INTEGER NOT NULL DEFAULT 0'],
     ['prebuild_cmd', 'TEXT'],
-    ['limits', 'TEXT']
+    ['limits', 'TEXT'],
+    ['rewrite_host', 'TEXT']
   ];
   const hostCols: Array<[string, string]> = [
     ['open_files', 'INTEGER'],

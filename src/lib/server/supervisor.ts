@@ -1122,10 +1122,11 @@ export async function recoverAfterBoot(recovery: BootRecovery): Promise<void> {
   }
   if (!published) return;
   for (const appId of started) {
-    const port = getApp(appId)?.port;
+    const app = getApp(appId);
+    const port = app?.port;
     if (!port || !published.has(port)) continue;
     try {
-      await addServeMapping(port);
+      await addServeMapping(port, app?.rewrite_host);
       db.insert(events)
         .values({ app_id: appId, level: 'info', msg: `tailnet address published again on :${port}` })
         .run();
