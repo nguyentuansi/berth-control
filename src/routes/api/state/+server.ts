@@ -211,6 +211,10 @@ export async function _snapshot(): Promise<Snapshot> {
     let chosen: { port: number; pid: number; cmd: string | null } | null = null;
     for (const l of listeners) {
       if (!l.isLocal || !l.pid) continue;
+      // Ignore OS-assigned helper ports (proxy relays, CDP/devtools, inspectors):
+      // they belong to the managed tree but are not the app's user-facing port.
+      if (l.port >= 49152) continue;
+      if (l.cmd && /--(?:remote-debugging-port|inspect(?:-brk)?)/.test(l.cmd)) continue;
       if (isAncestor(l.pid, st.managedPid, myCache)) {
         chosen = { port: l.port, pid: l.pid, cmd: l.cmd };
         break;
