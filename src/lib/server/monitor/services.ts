@@ -2,8 +2,10 @@ import { execSync } from 'node:child_process';
 
 // System service inventory for the dashboard's Services tab.
 //
-// Linux: systemctl list-units --type=service --all --no-pager --plain
+// Linux: systemctl [--user] list-units --type=service --all --no-pager --plain
 //   columns: UNIT LOAD ACTIVE SUB DESCRIPTION
+//   Both managers are read: most dev apps run as systemd *user* services,
+//   which the system manager doesn't list.
 //
 // macOS: launchctl list
 //   columns: PID Status Label  (one row per job; Status is exit code, "-"
@@ -19,7 +21,10 @@ import { execSync } from 'node:child_process';
 
 export interface ServiceRow {
   name: string;
-  status: 'running' | 'stopped' | 'failed' | 'unknown';
+  /** Which service manager owns it. A name can exist in both. */
+  scope: 'system' | 'user';
+  /** `completed` = a one-shot unit that ran and finished successfully. */
+  status: 'running' | 'completed' | 'stopped' | 'failed' | 'unknown';
   /** Linux: SUB column (e.g. "running", "dead", "exited"). macOS: numeric
    *  exit code as a string ("0", "1", ...) or "running". Free text — for
    *  display only. */
@@ -38,10 +43,17 @@ export function listServices(): ServiceRow[] {
 }
 
 function listLinuxServices(): ServiceRow[] {
+  const out = [...listSystemdUnits('system'), ...listSystemdUnits('user')];
+  return out.sort(compareServices);
+}
+
+function listSystemdUnits(scope: ServiceRow['scope']): ServiceRow[] {
   let raw: string;
   try {
+    // --user fails when there's no user manager (e.g. berth-control running as
+    // a system service); the system list is still returned then.
     raw = execSync(
-      "systemctl list-units --type=service --all --no-pager --plain --no-legend",
+      `systemctl ${scope === 'user' ? '--user ' : ''}list-units --type=service --all --no-pager --plain --no-legend`,
       { encoding: 'utf8', timeout: 4000, maxBuffer: 4 * 1024 * 1024 }
     );
   } catch {
@@ -56,17 +68,18 @@ function listLinuxServices(): ServiceRow[] {
     const parts = trimmed.split(/\s+/);
     if (parts.length < 4) continue;
     const [unit, load, active, sub] = parts;
+    // Units that others refer to but that aren't installed here.
+    if (load === 'not-found') continue;
     const description = parts.slice(4).join(' ') || null;
     out.push({
       name: unit.replace(/\.service$/, ''),
+      scope,
       status: deriveStatus(active, sub),
       sub,
       description,
       pid: null
     });
-    void load; // available in the raw row; we don't need it for the UI
   }
-  out.sort((a, b) => statusOrder(a.status) - statusOrder(b.status) || a.name.localeCompare(b.name));
   return out;
 }
 
@@ -81,6 +94,8 @@ function listMacServices(): ServiceRow[] {
   } catch {
     return [];
   }
+  // launchctl lists the domain of whoever runs it.
+  const scope: ServiceRow['scope'] = process.getuid?.() === 0 ? 'system' : 'user';
   const out: ServiceRow[] = [];
   for (const line of raw.split('\n').slice(1)) {
     // launchctl format:  PID   Status   Label
@@ -104,36 +119,47 @@ function listMacServices(): ServiceRow[] {
     else if (statusStr !== '-' && Number(statusStr) !== 0) status = 'failed';
     out.push({
       name,
+      scope,
       status,
       sub: pidStr === '-' ? `exit ${statusStr}` : 'running',
       description: null,
       pid
     });
   }
-  out.sort(
-    (a, b) => statusOrder(a.status) - statusOrder(b.status) || a.name.localeCompare(b.name)
-  );
-  return out;
+  return out.sort(compareServices);
 }
 
 function deriveStatus(active: string, sub: string): ServiceRow['status'] {
   if (active === 'active' && sub === 'running') return 'running';
   if (active === 'failed') return 'failed';
-  if (active === 'inactive' || sub === 'dead' || sub === 'exited') return 'stopped';
+  if (active === 'active' && sub === 'exited') return 'completed';
+  if (active === 'inactive' || sub === 'dead') return 'stopped';
   return 'unknown';
 }
 
+/** Most actionable status first; within a status, user services (the apps
+ *  people run themselves) before the operating system's. */
+function compareServices(a: ServiceRow, b: ServiceRow): number {
+  return (
+    statusOrder(a.status) - statusOrder(b.status) ||
+    b.scope.localeCompare(a.scope) ||
+    a.name.localeCompare(b.name)
+  );
+}
+
 function statusOrder(s: ServiceRow['status']): number {
-  // Sort: failed first (most actionable), then running, then stopped,
-  // then unknown.
+  // Sort: failed first (most actionable), then running, then unknown,
+  // completed and stopped.
   switch (s) {
     case 'failed':
       return 0;
     case 'running':
       return 1;
-    case 'stopped':
-      return 2;
-    default:
+    case 'completed':
       return 3;
+    case 'stopped':
+      return 4;
+    default:
+      return 2;
   }
 }

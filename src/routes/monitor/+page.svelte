@@ -3,6 +3,7 @@
   import { Cpu, MemoryStick, HardDrive, Thermometer, Activity, Wifi, AlertTriangle, Server, ListChecks } from 'lucide-svelte';
   import { Card } from '@berth/ui/card';
   import MultiLineChart from '@berth/ui/MultiLineChart.svelte';
+  import { foldPoint, newPoint, seriesValues, type HistoryPoint, type SeriesKey } from '$lib/monitor-series.js';
   // Chart primitive was removed from @berth/ui in the Layer-1 namespace
   // refactor; sparklines use single-series MultiLineChart with the
   // legend suppressed. Layer 4 (layerchart-backed Chart) will replace
@@ -38,6 +39,7 @@
     disk_used_gb: number | null;
     disk_avail_gb: number | null;
     net_per_iface: Record<string, { rx_bps: number; tx_bps: number }> | null;
+    net_total_bps: number | null;
     misc_temps: Record<string, number> | null;
   };
 
@@ -59,6 +61,7 @@
     kernel: string;
     total_ram_mb: number;
     cpu_count: number;
+    core_count: number | null;
     process_uptime_secs: number;
     system_uptime_secs: number;
     primary_ipv4: string | null;
@@ -89,7 +92,9 @@
   let activeRange = $state<RangeKey>('1H');
 
   let live: Sample | null = $state(null);
-  let history: Sample[] = $state([]);
+  let history: HistoryPoint[] = $state([]);
+  /** Width of one chart point. 0 = each point is a single reading. */
+  let bucketMs = $state(0);
   let connected = $state(false);
   let loadError = $state<string | null>(null);
   let es: EventSource | null = null;
@@ -110,13 +115,19 @@
   let processes = $state<ProcRow[]>([]);
   type ServiceRow = {
     name: string;
-    status: 'running' | 'stopped' | 'failed' | 'unknown';
+    scope: 'system' | 'user';
+    status: 'running' | 'completed' | 'stopped' | 'failed' | 'unknown';
     sub: string;
     description: string | null;
     pid: number | null;
   };
   let services = $state<ServiceRow[]>([]);
   let serviceFilter = $state('');
+
+  const serviceCounts = $derived({
+    running: services.filter((s) => s.status === 'running').length,
+    failed: services.filter((s) => s.status === 'failed').length
+  });
 
   const filteredServices = $derived.by(() => {
     const q = serviceFilter.trim().toLowerCase();
@@ -125,67 +136,60 @@
   });
 
   // Build the data shape MultiLineChart consumes from the history array.
-  // One helper per chart so the page can show "Temperatures (CPU+GPU+NVMe)"
-  // and "CPU + Memory" overlays without per-card timeline math.
-  const tempSeries = $derived.by(() => {
-    const series: { label: string; color: string; data: { ts: number; value: number }[] }[] = [];
-    const cpu = history.filter((s) => s.cpu_pkg_temp != null);
-    if (cpu.length > 1)
-      series.push({
-        label: 'CPU',
-        color: 'var(--ui-primary)',
-        data: cpu.map((s) => ({ ts: s.ts, value: s.cpu_pkg_temp! }))
-      });
-    const gpu = history.filter((s) => s.gpu_temp != null);
-    if (gpu.length > 1)
-      series.push({
-        label: 'GPU',
-        color: 'var(--ui-destructive)',
-        data: gpu.map((s) => ({ ts: s.ts, value: s.gpu_temp! }))
-      });
-    // Pull any NVMe temp out of misc_temps if present.
-    const nvme = history
-      .filter(
-        (s) => s.misc_temps && Object.keys(s.misc_temps).some((k) => /nvme/i.test(k))
-      )
-      .map((s) => {
-        const k = Object.keys(s.misc_temps!).find((k) => /nvme/i.test(k))!;
-        return { ts: s.ts, value: s.misc_temps![k] };
-      });
-    if (nvme.length > 1)
-      series.push({ label: 'NVMe', color: 'var(--ui-warning)', data: nvme });
-    return series;
+  // On long ranges a point covers many readings, so there's an average and a
+  // peak to choose from; on short ranges the two are the same.
+  function pointsOf(key: SeriesKey, stat: 'avg' | 'max'): { ts: number; value: number }[] {
+    return history.filter((p) => p[stat][key] != null).map((p) => ({ ts: p.ts, value: p[stat][key]! }));
+  }
+
+  // Break chart lines where readings are missing (machine off, berth stopped).
+  // Three times the usual spacing tolerates a late or skipped reading.
+  const maxGapMs = $derived.by(() => {
+    const steps = history.slice(1).map((p, i) => p.ts - history[i].ts).sort((x, y) => x - y);
+    return Math.max(60_000, 3 * (steps[Math.floor(steps.length / 2)] ?? 0));
   });
 
-  // CPU and Memory live on their own time-series cards. Each is a
-  // single-series MultiLineChart so the Y-axis auto-scales to the data
-  // (a 5-15% CPU range stays readable instead of being flattened against
-  // a 0-100% axis dominated by RAM).
-  const cpuUsageSeries = $derived.by(() => {
-    const cpu = history.filter((s) => s.cpu_util_total != null);
-    if (cpu.length <= 1) return [];
+  const bucketLabel = $derived.by(() => {
+    const mins = bucketMs / 60_000;
+    return mins >= 90 ? `${+(mins / 60).toFixed(1)} h` : `${Math.max(1, Math.round(mins))} min`;
+  });
+
+  // Temperatures: the hottest reading of each point is the one that matters.
+  const tempSeries = $derived.by(() => {
+    const defs: { key: SeriesKey; label: string; color: string }[] = [
+      { key: 'cpu_temp', label: 'CPU', color: 'var(--ui-primary)' },
+      { key: 'gpu_temp', label: 'GPU', color: 'var(--ui-destructive)' },
+      { key: 'nvme_temp', label: 'NVMe', color: 'var(--ui-warning)' }
+    ];
+    return defs
+      .map((d) => ({
+        label: bucketMs > 0 ? `${d.label} peak` : d.label,
+        color: d.color,
+        data: pointsOf(d.key, 'max')
+      }))
+      .filter((d) => d.data.length > 1);
+  });
+
+  // CPU and Memory live on their own time-series cards, so each Y-axis
+  // auto-scales to its data (a 5-15% CPU range stays readable instead of
+  // being flattened against an axis dominated by RAM). Long ranges draw the
+  // average with the peak behind it, so a short spike stays visible without
+  // looking like the normal level.
+  function usageSeries(key: SeriesKey, label: string, color: string) {
+    const avg = pointsOf(key, 'avg');
+    if (avg.length <= 1) return [];
+    if (bucketMs === 0) return [{ label, color, data: avg }];
     return [
       {
-        label: 'CPU %',
-        color: 'var(--ui-primary)',
-        data: cpu.map((s) => ({ ts: s.ts, value: s.cpu_util_total! }))
-      }
+        label: 'Peak',
+        color: `color-mix(in oklab, ${color} 40%, transparent)`,
+        data: pointsOf(key, 'max')
+      },
+      { label: 'Average', color, data: avg }
     ];
-  });
-  const memUsageSeries = $derived.by(() => {
-    const mem = history.filter((s) => s.mem_total_mb != null && s.mem_available_mb != null);
-    if (mem.length <= 1) return [];
-    return [
-      {
-        label: 'Memory %',
-        color: 'var(--ui-success)',
-        data: mem.map((s) => ({
-          ts: s.ts,
-          value: ((s.mem_total_mb! - s.mem_available_mb!) / s.mem_total_mb!) * 100
-        }))
-      }
-    ];
-  });
+  }
+  const cpuUsageSeries = $derived(usageSeries('cpu', 'CPU %', 'var(--ui-primary)'));
+  const memUsageSeries = $derived(usageSeries('mem_pct', 'Memory %', 'var(--ui-success)'));
 
   // Status badge for a temperature value vs its configured threshold.
   // Returns "Normal" if below warn, "Warning" otherwise. Null if either
@@ -196,6 +200,12 @@
     const warn = t?.warn_value;
     if (warn == null) return { label: 'Normal', tone: 'ok' };
     return value >= warn ? { label: 'Warning', tone: 'warn' } : { label: 'Normal', tone: 'ok' };
+  }
+
+  /** "6C/12T" = 6 cores, 12 hardware threads. */
+  function cpuShape(threads: number): string {
+    const cores = sysInfo?.core_count;
+    return cores == null ? `${threads}T` : `${cores}C/${threads}T`;
   }
 
   function fmtUptime(s: number | null | undefined): string {
@@ -228,40 +238,13 @@
     return Math.max(0, Math.min(100, ((live.swap_total_mb - live.swap_free_mb) / live.swap_total_mb) * 100));
   });
 
-  // Sparkline data. `{ts, value}` shape matches MultiLineChart's series
-  // contract directly — wrap each derived array in a one-element series
-  // at the call site (label is unused when showLegend={false}).
-  const cpuHistory = $derived.by(() =>
-    history
-      .filter((s) => s.cpu_util_total != null)
-      .map((s) => ({ ts: s.ts, value: s.cpu_util_total! }))
-  );
-  const cpuTempHistory = $derived.by(() =>
-    history
-      .filter((s) => s.cpu_pkg_temp != null)
-      .map((s) => ({ ts: s.ts, value: s.cpu_pkg_temp! }))
-  );
-  const gpuTempHistory = $derived.by(() =>
-    history
-      .filter((s) => s.gpu_temp != null)
-      .map((s) => ({ ts: s.ts, value: s.gpu_temp! }))
-  );
-  const ramHistory = $derived.by(() =>
-    history
-      .filter((s) => s.mem_total_mb != null && s.mem_available_mb != null)
-      .map((s) => ({
-        ts: s.ts,
-        value: ((s.mem_total_mb! - s.mem_available_mb!) / s.mem_total_mb!) * 100
-      }))
-  );
-  const netHistory = $derived.by(() =>
-    history
-      .filter((s) => s.net_per_iface != null)
-      .map((s) => {
-        let total = 0;
-        for (const v of Object.values(s.net_per_iface!)) total += v.rx_bps + v.tx_bps;
-        return { ts: s.ts, value: total / 1024 }; // KB/s
-      })
+  // Sparkline data: peaks, so spikes survive on long ranges.
+  const cpuHistory = $derived(pointsOf('cpu', 'max'));
+  const cpuTempHistory = $derived(pointsOf('cpu_temp', 'max'));
+  const gpuTempHistory = $derived(pointsOf('gpu_temp', 'max'));
+  const ramHistory = $derived(pointsOf('mem_pct', 'max'));
+  const netHistory = $derived(
+    pointsOf('net_bps', 'max').map((p) => ({ ts: p.ts, value: p.value / 1024 })) // KB/s
   );
 
   // Map the project's old Chart `variant` prop to a CSS color the
@@ -401,17 +384,18 @@
     try {
       const minutes = RANGE_MINUTES[activeRange];
       const since = Date.now() - minutes * 60 * 1000;
-      // Cap points by range so the @berth/ui Chart stays responsive: 120
-      // points for short ranges (5–60M = ~2–30s/point), 240 for medium
-      // (6–24h), 480 for long (7–30D ≈ 90s–1.5min/point).
-      const max = minutes <= 60 ? 120 : minutes <= 1440 ? 240 : 480;
+      // Cap points by range so the @berth/ui Chart stays responsive. Up to
+      // an hour every reading fits (at most one per 5s); 240 points for medium
+      // (6–24h = 1.5–6min/point), 480 for long (7–30D = 21–90min/point).
+      const max = minutes <= 60 ? 720 : minutes <= 1440 ? 240 : 480;
       const r = await fetch(`/api/monitor/history?from=${since}&max=${max}`);
       if (!r.ok) {
         loadError = `history load failed (${r.status})`;
         return;
       }
-      const j = (await r.json()) as { samples: Sample[] };
-      history = j.samples ?? [];
+      const j = (await r.json()) as { bucket_ms: number; samples: HistoryPoint[] };
+      bucketMs = j.bucket_ms ?? 0;
+      history = (j.samples ?? []).map(({ start, ts, n, avg, max }) => ({ start, ts, n, avg, max }));
       loadError = null;
     } catch (e) {
       loadError = e instanceof Error ? e.message : String(e);
@@ -458,9 +442,13 @@
     // Refresh process list every 5s — they churn fast and pushing via SSE
     // would more than double the per-tick payload for negligible UX gain.
     // Services are slower-changing AND systemctl/launchctl spawns are
-    // pricier (~50-200ms) so refresh those every 30s.
+    // pricier (~50-200ms) so refresh those every 30s. System info goes with
+    // them to keep the two uptimes moving.
     const procTimer = setInterval(() => void loadProcesses(), 5000);
-    const svcTimer = setInterval(() => void loadServices(), 30000);
+    const svcTimer = setInterval(() => {
+      void loadServices();
+      void loadSysInfo();
+    }, 30000);
 
     es = new EventSource('/api/monitor/state');
     es.addEventListener('meta', () => {
@@ -475,7 +463,12 @@
         };
         live = payload.sample;
         const last = history[history.length - 1];
-        if (!last || payload.ts > last.ts) history.push({ ...payload.sample, ts: payload.ts });
+        if (!last || payload.ts > last.ts) {
+          const v = seriesValues(payload.sample);
+          // Long ranges: the reading joins the newest point until that's full.
+          if (last && bucketMs > 0 && payload.ts < last.start + bucketMs) foldPoint(last, payload.ts, v);
+          else history.push(newPoint(payload.ts, v));
+        }
         // Cutoff matches the user's active range — so a 5M view drops
         // anything older, and a 30D view keeps a month's tail.
         const cutoff = Date.now() - RANGE_MINUTES[activeRange] * 60 * 1000;
@@ -563,8 +556,8 @@
             <span class="sys-value b-mono">{sysInfo.kernel}</span>
           </div>
           <div class="sys-row">
-            <span class="sys-label">Arch · CPUs</span>
-            <span class="sys-value b-mono">{sysInfo.arch} · {sysInfo.cpu_count}</span>
+            <span class="sys-label">Arch · CPU</span>
+            <span class="sys-value b-mono">{sysInfo.arch} · {cpuShape(sysInfo.cpu_count)}</span>
           </div>
           <div class="sys-row">
             <span class="sys-label">RAM</span>
@@ -598,7 +591,7 @@
         <div class="card-big">{live.cpu_pkg_temp.toFixed(1)}°C</div>
         <div class="card-sub">package</div>
         {#if cpuTempHistory.length > 1}
-          <div class="card-chart"><MultiLineChart series={sparkSeries('CPU temp', cpuTempHistory, sparkColor(tempBadge('cpu_temp', live.cpu_pkg_temp)?.tone === 'warn' ? 'danger' : 'primary'))} height={80} showLegend={false} /></div>
+          <div class="card-chart"><MultiLineChart series={sparkSeries('CPU temp', cpuTempHistory, sparkColor(tempBadge('cpu_temp', live.cpu_pkg_temp)?.tone === 'warn' ? 'danger' : 'primary'))} height={80} showLegend={false} {maxGapMs} /></div>
         {/if}
       {/snippet}
     </Card>
@@ -619,7 +612,7 @@
         <div class="card-big">{live.gpu_temp.toFixed(1)}°C</div>
         <div class="card-sub">GPU sensor</div>
         {#if gpuTempHistory.length > 1}
-          <div class="card-chart"><MultiLineChart series={sparkSeries('GPU temp', gpuTempHistory, sparkColor(tempBadge('gpu_temp', live.gpu_temp)?.tone === 'warn' ? 'danger' : 'primary'))} height={80} showLegend={false} /></div>
+          <div class="card-chart"><MultiLineChart series={sparkSeries('GPU temp', gpuTempHistory, sparkColor(tempBadge('gpu_temp', live.gpu_temp)?.tone === 'warn' ? 'danger' : 'primary'))} height={80} showLegend={false} {maxGapMs} /></div>
         {/if}
       {/snippet}
     </Card>
@@ -638,11 +631,11 @@
       <div class="card-sub">
         {#if live?.cpu_pkg_temp != null}package {live.cpu_pkg_temp.toFixed(1)}°C{/if}
         {#if live?.cpu_util_cores}
-          · {live.cpu_util_cores.length} cores
+          · {live.cpu_util_cores.length} threads
         {/if}
       </div>
       {#if cpuHistory.length > 1}
-        <div class="card-chart"><MultiLineChart series={sparkSeries('CPU %', cpuHistory, sparkColor('primary'))} height={80} showLegend={false} /></div>
+        <div class="card-chart"><MultiLineChart series={sparkSeries('CPU %', cpuHistory, sparkColor('primary'))} yMax={100} height={80} showLegend={false} {maxGapMs} /></div>
       {/if}
     {/snippet}
   </Card>
@@ -663,7 +656,7 @@
         {#if swapUsedPct != null}· swap {swapUsedPct.toFixed(0)}%{/if}
       </div>
       {#if ramHistory.length > 1}
-        <div class="card-chart"><MultiLineChart series={sparkSeries('Memory %', ramHistory, sparkColor(ramUsedPct != null && ramUsedPct >= 90 ? 'danger' : ramUsedPct != null && ramUsedPct >= 80 ? 'warning' : 'primary'))} height={80} showLegend={false} /></div>
+        <div class="card-chart"><MultiLineChart series={sparkSeries('Memory %', ramHistory, sparkColor(ramUsedPct != null && ramUsedPct >= 90 ? 'danger' : ramUsedPct != null && ramUsedPct >= 80 ? 'warning' : 'primary'))} yMax={100} height={80} showLegend={false} {maxGapMs} /></div>
       {/if}
     {/snippet}
   </Card>
@@ -729,7 +722,7 @@
           {/each}
         </div>
         {#if netHistory.length > 1}
-          <div class="card-chart"><MultiLineChart series={sparkSeries('Network KB/s', netHistory, sparkColor('primary'))} height={80} showLegend={false} /></div>
+          <div class="card-chart"><MultiLineChart series={sparkSeries('Network KB/s', netHistory, sparkColor('primary'))} height={80} showLegend={false} {maxGapMs} /></div>
         {/if}
       {/snippet}
     </Card>
@@ -742,8 +735,9 @@
         <div class="card-head">
           <Thermometer size={14} />
           <strong>Temperatures · {activeRange}</strong>
+          {#if bucketMs > 0}<span class="b-mute2 small">{bucketLabel} per point</span>{/if}
         </div>
-        <MultiLineChart series={tempSeries} yUnit="°C" height={220} interactive />
+        <MultiLineChart series={tempSeries} yUnit="°C" height={220} interactive {maxGapMs} />
       {/snippet}
     </Card>
   {/if}
@@ -755,8 +749,9 @@
         <div class="card-head">
           <Cpu size={14} />
           <strong>CPU usage · {activeRange}</strong>
+          {#if bucketMs > 0}<span class="b-mute2 small">{bucketLabel} per point</span>{/if}
         </div>
-        <MultiLineChart series={cpuUsageSeries} yUnit="%" height={220} interactive />
+        <MultiLineChart series={cpuUsageSeries} yUnit="%" yMax={100} height={220} interactive {maxGapMs} />
       {/snippet}
     </Card>
   {/if}
@@ -768,8 +763,9 @@
         <div class="card-head">
           <MemoryStick size={14} />
           <strong>Memory usage · {activeRange}</strong>
+          {#if bucketMs > 0}<span class="b-mute2 small">{bucketLabel} per point</span>{/if}
         </div>
-        <MultiLineChart series={memUsageSeries} yUnit="%" height={220} interactive />
+        <MultiLineChart series={memUsageSeries} yUnit="%" yMax={100} height={220} interactive {maxGapMs} />
       {/snippet}
     </Card>
   {/if}
@@ -812,7 +808,7 @@
         <div class="card-head">
           <ListChecks size={14} />
           <strong>Services</strong>
-          <span class="b-mute2 small">({services.length} total · {services.filter((s) => s.status === 'running').length} running)</span>
+          <span class="b-mute2 small">({serviceCounts.running} running · {serviceCounts.failed} failed)</span>
           <span class="card-head-trail">
             <input
               type="search"
@@ -829,7 +825,7 @@
             <span>Name</span>
             <span class="svc-detail">Detail</span>
           </div>
-          {#each filteredServices.slice(0, 100) as s (s.name)}
+          {#each filteredServices.slice(0, 100) as s (`${s.scope}:${s.name}`)}
             <div class="svc-row">
               <span class="svc-status">
                 <span class="svc-dot {s.status}" title={s.status}></span>
@@ -837,7 +833,7 @@
               </span>
               <span class="b-mono svc-name" title={s.description ?? s.name}>{s.name}</span>
               <span class="svc-detail b-mute2 b-mono">
-                {s.pid != null ? `pid ${s.pid}` : s.sub}
+                {s.scope} · {s.pid != null ? `pid ${s.pid}` : s.sub}
               </span>
             </div>
           {/each}
@@ -1259,6 +1255,7 @@
     flex-shrink: 0;
   }
   .svc-dot.running { background: var(--b-ok); }
+  .svc-dot.completed { background: var(--b-ok); opacity: 0.4; }
   .svc-dot.stopped { background: var(--b-text-3); }
   .svc-dot.failed { background: var(--b-bad); }
   .svc-dot.unknown { background: var(--b-warn); opacity: 0.7; }

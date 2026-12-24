@@ -45,6 +45,10 @@ export interface HostSample {
   /** bytes-per-second per interface name. Discovered at runtime — never
    *  hardcode names like `eno1` / `tailscale0` / `en0`. */
   net_per_iface: Record<string, { rx_bps: number; tx_bps: number }> | null;
+  /** rx + tx over the physical interfaces only, so traffic that passes through
+   *  a tunnel or bridge isn't counted twice. Not stored; derived from
+   *  net_per_iface. */
+  net_total_bps: number | null;
 
   /** Hardware-specific extra temps that don't fit the named CPU/GPU slots:
    *  motherboard, NVMe sensors, WiFi controller, ACPI thermal zones, etc.
@@ -91,6 +95,7 @@ export function emptySample(): HostSample {
     open_files: null,
     open_files_max: null,
     net_per_iface: null,
+    net_total_bps: null,
     misc_temps: null
   };
 }

@@ -1,8 +1,11 @@
 import { json, error } from '@sveltejs/kit';
-import { gte, lte, and, asc } from 'drizzle-orm';
+import { gte, lte, and, asc, inArray } from 'drizzle-orm';
 import type { RequestHandler } from './$types.js';
 import { db, schema } from '$lib/server/db/index.js';
 import { requireUser } from '$lib/server/auth.js';
+import { netTotalBps, physicalInterfaces } from '$lib/server/monitor/net.js';
+import type { HostSample } from '$lib/server/monitor/sensors-shared.js';
+import { foldPoint, newPoint, seriesValues, type HistoryPoint } from '$lib/monitor-series.js';
 
 // Time-range query for the charts page.
 //
@@ -12,11 +15,15 @@ import { requireUser } from '$lib/server/auth.js';
 //   max    — cap on rows returned. We downsample server-side to keep the
 //            response shape predictable for the client; default 600.
 //
-// Why downsample on the server: a 90-day window at 60-second granularity is
-// ~130k rows. The chart renderer (Chart.js) chokes past ~2k points, and the
-// network transfer is wasteful — most adjacent samples are nearly identical.
-// We bucket-sample: divide the requested window into `max` evenly-spaced
-// buckets and pick one sample per bucket (the median timestamp's row).
+// Why downsample on the server: a 90-day window at 10-second granularity is
+// ~780k rows. The chart renderer chokes past ~2k points, and the network
+// transfer is wasteful — most adjacent samples are nearly identical.
+// The window is divided into `max` equal buckets. Every reading in a bucket
+// counts: each returned sample carries `avg` and `max` for the charted values
+// (see monitor-series.ts), so a short spike still shows up on a 30-day chart.
+// The other fields come from the newest row in the bucket.
+//
+// `bucket_ms` is 0 when every row fits and nothing was combined.
 //
 // JSON columns (cpu_util_cores, net_per_iface, misc_temps, cpu_core_temps)
 // are returned parsed so the client doesn't re-JSON-parse each row.
@@ -32,34 +39,24 @@ export const GET: RequestHandler = async ({ url, locals }) => {
     throw error(400, 'invalid range');
   }
 
-  const rows = db
-    .select()
-    .from(schema.host_readings)
-    .where(and(gte(schema.host_readings.ts, new Date(from)), lte(schema.host_readings.ts, new Date(to))))
-    .orderBy(asc(schema.host_readings.ts))
+  const hr = schema.host_readings;
+  // First pass: only the columns the charts need, over every row.
+  const readings = db
+    .select({
+      id: hr.id,
+      ts: hr.ts,
+      cpu_util_total: hr.cpu_util_total,
+      cpu_pkg_temp: hr.cpu_pkg_temp,
+      gpu_temp: hr.gpu_temp,
+      misc_temps: hr.misc_temps,
+      mem_total_mb: hr.mem_total_mb,
+      mem_available_mb: hr.mem_available_mb,
+      net_per_iface: hr.net_per_iface
+    })
+    .from(hr)
+    .where(and(gte(hr.ts, new Date(from)), lte(hr.ts, new Date(to))))
+    .orderBy(asc(hr.ts))
     .all();
-
-  // Server-side bucket downsample. Picks the first row whose timestamp lands
-  // in each bucket. For empty buckets we just emit nothing — gaps in the
-  // chart honestly reflect missing data instead of inventing a value.
-  const bucketed: typeof rows = [];
-  if (rows.length <= max) {
-    bucketed.push(...rows);
-  } else {
-    const bucketWidthMs = (to - from) / max;
-    let cursor = from;
-    let idx = 0;
-    for (let b = 0; b < max && idx < rows.length; b++) {
-      const bucketEnd = cursor + bucketWidthMs;
-      // First row whose ts falls in [cursor, bucketEnd).
-      while (idx < rows.length && rows[idx].ts.getTime() < cursor) idx++;
-      if (idx < rows.length && rows[idx].ts.getTime() < bucketEnd) {
-        bucketed.push(rows[idx]);
-        idx++;
-      }
-      cursor = bucketEnd;
-    }
-  }
 
   // Parse JSON columns so the client doesn't need to. The DB-side column is
   // TEXT — Drizzle gives it back as a string.
@@ -73,8 +70,41 @@ export const GET: RequestHandler = async ({ url, locals }) => {
     }
   };
 
-  const samples = bucketed.map((r) => ({
-    ts: r.ts.getTime(),
+  // Empty buckets produce nothing — gaps in the chart honestly reflect
+  // missing data instead of inventing a value.
+  const bucketMs = readings.length <= max ? 0 : (to - from) / max;
+  const physical = physicalInterfaces();
+  const points = new Map<number, HistoryPoint>(); // keyed by the id of the newest row
+  let current: { id: number; index: number; point: HistoryPoint } | null = null;
+  for (const r of readings) {
+    const ts = r.ts.getTime();
+    const v = seriesValues({
+      ...r,
+      misc_temps: parseJson(r.misc_temps) as Record<string, number> | null,
+      net_total_bps: netTotalBps(parseJson(r.net_per_iface) as HostSample['net_per_iface'], physical)
+    });
+    // `to` itself would land one past the last bucket.
+    const index = bucketMs > 0 ? Math.min(max - 1, Math.floor((ts - from) / bucketMs)) : -1;
+    if (current && bucketMs > 0 && index === current.index) {
+      foldPoint(current.point, ts, v);
+      current.id = r.id;
+      continue;
+    }
+    if (current) points.set(current.id, current.point);
+    current = { id: r.id, index, point: newPoint(ts, v, bucketMs > 0 ? from + index * bucketMs : ts) };
+  }
+  if (current) points.set(current.id, current.point);
+
+  // Second pass: the full rows behind the returned points.
+  const rows = db
+    .select()
+    .from(hr)
+    .where(inArray(hr.id, [...points.keys()]))
+    .orderBy(asc(hr.ts))
+    .all();
+
+  const samples = rows.map((r) => ({
+    ...points.get(r.id)!,
     cpu_util_total: r.cpu_util_total,
     cpu_util_cores: parseJson(r.cpu_util_cores),
     cpu_pkg_temp: r.cpu_pkg_temp,
@@ -98,5 +128,5 @@ export const GET: RequestHandler = async ({ url, locals }) => {
     misc_temps: parseJson(r.misc_temps)
   }));
 
-  return json({ from, to, count: samples.length, samples });
+  return json({ from, to, count: samples.length, bucket_ms: bucketMs, samples });
 };

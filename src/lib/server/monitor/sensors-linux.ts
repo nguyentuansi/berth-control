@@ -2,6 +2,7 @@ import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { execSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { emptySample, type HostSample, type SensorModule } from './sensors-shared.js';
+import { netTotalBps, physicalInterfaces } from './net.js';
 
 // Linux host monitoring. Ported from pcmonitor's Rust collector (which see
 // for the original implementation). Reads /proc, /sys/class/hwmon, and
@@ -240,6 +241,7 @@ function sampleNet(s: HostSample): void {
         if (rxBps > 0 || txBps > 0) out[name] = { rx_bps: rxBps, tx_bps: txBps };
       }
       if (Object.keys(out).length > 0) s.net_per_iface = out;
+      s.net_total_bps = netTotalBps(out, physicalInterfaces());
     }
   }
   prevNet = { ts, rx, tx };

@@ -1,5 +1,6 @@
 import { execSync } from 'node:child_process';
 import { emptySample, type HostSample, type SensorModule } from './sensors-shared.js';
+import { netTotalBps, physicalInterfaces } from './net.js';
 import { available as nativeTempAvailable, readTemperature } from './native-temp.js';
 
 // macOS host monitoring. Same surface as sensors-linux but pulls from
@@ -308,6 +309,7 @@ function sampleNet(s: HostSample): void {
         if (rxBps > 0 || txBps > 0) result[name] = { rx_bps: rxBps, tx_bps: txBps };
       }
       if (Object.keys(result).length > 0) s.net_per_iface = result;
+      s.net_total_bps = netTotalBps(result, physicalInterfaces());
     }
   }
   prevNet = { ts, rx, tx };
