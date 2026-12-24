@@ -353,6 +353,10 @@ export function mappingsByLocalPort(mappings: TailscaleMapping[]): Map<number, T
   return m;
 }
 
+/** Lowest port the OS hands out for `listen(0)`, which is how Host-rewrite
+ *  proxies get theirs (Linux starts at 32768, macOS at 49152). */
+const EPHEMERAL_PORT_MIN = 32_768;
+
 /** On berth-control boot, repair tailscale serve mappings whose Host-rewrite
  *  proxy was lost when the previous berth process died.
  *
@@ -369,7 +373,11 @@ export function mappingsByLocalPort(mappings: TailscaleMapping[]): Map<number, T
  *  rewrites the tailscale serve mapping to point at it. Idempotent: if
  *  the proxy already exists (e.g. ensureHostRewriteProxy returns the
  *  cached one), addServeMapping still removes+republishes the tailscale
- *  side, which heals stale mappings from any cause. */
+ *  side, which heals stale mappings from any cause.
+ *
+ *  Only mappings that point at a proxy port are touched. One that points
+ *  straight at an app (`:5200 → :5201`) is merely waiting for that app to
+ *  start; rewriting it would send it to the wrong port for good. */
 export async function reattachProxiesOnBoot(): Promise<void> {
   const { default: net } = await import('node:net');
   const probe = (port: number): Promise<boolean> =>
@@ -398,6 +406,7 @@ export async function reattachProxiesOnBoot(): Promise<void> {
 
   let repaired = 0;
   for (const m of status.mappings) {
+    if (m.localPort < EPHEMERAL_PORT_MIN) continue;
     const proxyAlive = await probe(m.localPort);
     if (proxyAlive) continue;
     try {
