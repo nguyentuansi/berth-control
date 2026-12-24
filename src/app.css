@@ -87,6 +87,42 @@ html.dark {
   color-scheme: dark;
 }
 
+/* @berth/ui in berth-control's register. Its components are written against
+ * the --ui-* tokens; here those read the --b-* ones, so a Button, a Switch, an
+ * Input or a Card looks like the rest of this app in both themes (the layout
+ * sets data-theme from mode-watcher). html[data-theme] outranks @berth/ui's own
+ * :root and [data-theme="light"] blocks. Primary text is a dark ink: on either
+ * theme's orange it reads at 5.7:1 (light) and 7.9:1 (dark); white would not. */
+html[data-theme] {
+  --ui-background: var(--b-bg);
+  --ui-foreground: var(--b-text);
+  --ui-card: var(--b-surface);
+  --ui-card-foreground: var(--b-text);
+  --ui-popover: var(--b-surface);
+  --ui-popover-foreground: var(--b-text);
+  --ui-primary: var(--b-accent);
+  --ui-primary-foreground: #1a1208;
+  --ui-secondary: var(--b-surface-2);
+  --ui-secondary-foreground: var(--b-text);
+  --ui-muted: var(--b-surface-2);
+  --ui-muted-foreground: var(--b-text-2);
+  --ui-accent: var(--b-surface-2);
+  --ui-accent-foreground: var(--b-text);
+  --ui-destructive: var(--b-bad);
+  --ui-success: var(--b-ok);
+  --ui-warning: var(--b-warn);
+  --ui-border: var(--b-border);
+  --ui-input: var(--b-border-2);
+  --ui-ring: color-mix(in oklab, var(--b-accent) 55%, transparent);
+  --ui-hov: var(--b-surface-2);
+  --ui-border-strong: var(--b-border-2);
+  --ui-accent-signal: var(--b-accent);
+  --ui-accent-soft: var(--b-accent-soft);
+  --radius-ui: 8px;
+  --font-ui-sans: var(--b-sans);
+  --font-ui-mono: var(--b-mono);
+}
+
 html, body {
   background: var(--b-bg);
   color: var(--b-text);

@@ -296,6 +296,160 @@ export const uptime_samples = sqliteTable('uptime_samples', {
   up: integer('up').notNull()
 });
 
+// ── Test Ops (docs/test-ops-spec.md §7) ──────────────────────────────────
+// Prefixed test_ because `runs` is already an app's start → stop. The test
+// worker (tools/test-worker.mjs, a separate process) reads and writes these
+// same tables with plain SQL; a column change here is a change there too.
+
+/** A project Test Ops knows: discovered from Claude Code history, the apps
+ *  table, or added by hand. Its identity is its realpath (a linked worktree
+ *  maps back to the main repo). */
+export const test_projects = sqliteTable('test_projects', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  realpath: text('realpath').notNull().unique(),
+  remote: text('remote'),
+  name: text('name').notNull(),
+  /** discovered · enabled · paused · archived */
+  state: text('state').notNull().default('discovered'),
+  /** The state to go back to when an archived project is active again. */
+  prev_state: text('prev_state'),
+  /** JSON array: claude · apps · manual */
+  sources: text('sources'),
+  is_git: integer('is_git', { mode: 'boolean' }).notNull().default(true),
+  /** Run what each new commit on this checkout changed (§12, P4). Off by default. */
+  trigger_git: integer('trigger_git', { mode: 'boolean' }).notNull().default(false),
+  /** The HEAD the git trigger last saw. */
+  git_head: text('git_head'),
+  /** override · project · proposal: where the effective config came from at
+   *  the last look (the effective config is re-read on every run). */
+  config_source: text('config_source'),
+  /** berth-control's copy of the config (§5): wins over .claude/tests.json. */
+  config_json: text('config_json'),
+  /** The detector's proposal (§5.2), with its notes. Never run unconfirmed. */
+  proposal_json: text('proposal_json'),
+  proposal_notes: text('proposal_notes'),
+  /** What the operator confirmed: the hash of every command (config.mjs
+   *  confirmedHash) and the config itself, for the diff when it changes. */
+  confirmed_hash: text('confirmed_hash'),
+  confirmed_json: text('confirmed_json'),
+  confirmed_by: text('confirmed_by'),
+  confirmed_at: integer('confirmed_at', { mode: 'timestamp_ms' }),
+  last_activity_at: integer('last_activity_at', { mode: 'timestamp_ms' }),
+  created_at: integer('created_at', { mode: 'timestamp_ms' }).notNull().$defaultFn(() => new Date()),
+  updated_at: integer('updated_at', { mode: 'timestamp_ms' }).notNull().$defaultFn(() => new Date())
+});
+
+/** Per project and suite: what it last did. */
+export const test_suites = sqliteTable('test_suites', {
+  project_id: integer('project_id').notNull().references(() => test_projects.id, { onDelete: 'cascade' }),
+  suite_id: text('suite_id').notNull(),
+  cmd_hash: text('cmd_hash'),
+  last_status: text('last_status'),
+  last_run_at: integer('last_run_at', { mode: 'timestamp_ms' }),
+  median_ms: integer('median_ms'),
+  /** The impact map (§6 v2, P5): JSON list of the files this suite executed,
+   *  relative to the repo root, from a run with V8 coverage on. Valid while
+   *  impact_cmd_hash is the suite's command's hash. */
+  impact_json: text('impact_json'),
+  impact_files: integer('impact_files'),
+  impact_cmd_hash: text('impact_cmd_hash'),
+  impact_sha: text('impact_sha'),
+  impact_built_at: integer('impact_built_at', { mode: 'timestamp_ms' }),
+  /** Why there is no map (the suite does not run on Node, …). */
+  impact_note: text('impact_note')
+});
+
+/** One request to run tests: queued → running → passed|failed|cancelled|error.
+ *  A capture-mode command (bct exec) is imported as a run with exec_id set. */
+export const test_runs = sqliteTable('test_runs', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  project_id: integer('project_id').notNull().references(() => test_projects.id, { onDelete: 'cascade' }),
+  /** JSON {mode, range?, base?, suites?}: the supersede key. */
+  ref_spec: text('ref_spec').notNull(),
+  ref_label: text('ref_label').notNull(),
+  head_sha: text('head_sha'),
+  base_sha: text('base_sha'),
+  /** The commit the worktree is made from: a snapshot of the working tree. */
+  snapshot_sha: text('snapshot_sha'),
+  /** agent · ui · git · nightly · ci */
+  reason: text('reason').notNull(),
+  priority: integer('priority').notNull().default(0),
+  /** The agent's session id, or the operator's login. */
+  requested_by: text('requested_by'),
+  status: text('status').notNull().default('queued'),
+  /** The effective config when the run was asked for, and what it runs. */
+  config_json: text('config_json'),
+  suites_json: text('suites_json'),
+  delegate_args: text('delegate_args'),
+  /** JSON {suite: why it was picked}. */
+  selection_json: text('selection_json'),
+  /** The git checkout the run comes from: the project's own, or another
+   *  checkout of the same remote (a CI job's). */
+  repo_path: text('repo_path'),
+  /** Collect V8 coverage and rebuild impact maps (P5). */
+  coverage: integer('coverage', { mode: 'boolean' }).notNull().default(false),
+  changed_count: integer('changed_count'),
+  needs_approval: integer('needs_approval', { mode: 'boolean' }).notNull().default(false),
+  approved_by: text('approved_by'),
+  approved_at: integer('approved_at', { mode: 'timestamp_ms' }),
+  cancel_requested: integer('cancel_requested', { mode: 'boolean' }).notNull().default(false),
+  worker_pid: integer('worker_pid'),
+  workspace_path: text('workspace_path'),
+  note: text('note'),
+  exec_id: text('exec_id').unique(),
+  summary_text: text('summary_text'),
+  bytes_returned_to_agent: integer('bytes_returned_to_agent').notNull().default(0),
+  log_bytes: integer('log_bytes').notNull().default(0),
+  /** "unit,e2e" — the red signature for notification dedupe (§11). */
+  signature: text('signature'),
+  notified_at: integer('notified_at', { mode: 'timestamp_ms' }),
+  /** pushed · suppressed (same signature within the hour) · stale · off */
+  notify_result: text('notify_result'),
+  created_at: integer('created_at', { mode: 'timestamp_ms' }).notNull().$defaultFn(() => new Date()),
+  started_at: integer('started_at', { mode: 'timestamp_ms' }),
+  finished_at: integer('finished_at', { mode: 'timestamp_ms' })
+});
+
+export const test_suite_runs = sqliteTable('test_suite_runs', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  run_id: integer('run_id').notNull().references(() => test_runs.id, { onDelete: 'cascade' }),
+  suite_id: text('suite_id').notNull(),
+  status: text('status').notNull(),
+  duration_ms: integer('duration_ms'),
+  passed: integer('passed'),
+  failed: integer('failed'),
+  skipped: integer('skipped'),
+  summary_line: text('summary_line'),
+  parser: text('parser'),
+  log_path: text('log_path'),
+  log_bytes: integer('log_bytes'),
+  attempts: integer('attempts').notNull().default(1),
+  flaky: integer('flaky', { mode: 'boolean' }).notNull().default(false),
+  started_at: integer('started_at', { mode: 'timestamp_ms' }),
+  finished_at: integer('finished_at', { mode: 'timestamp_ms' })
+});
+
+export const test_failures = sqliteTable('test_failures', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  suite_run_id: integer('suite_run_id').notNull().references(() => test_suite_runs.id, { onDelete: 'cascade' }),
+  name: text('name'),
+  file: text('file'),
+  line: integer('line'),
+  /** Redacted, at most 300 characters. */
+  message: text('message')
+});
+
+/** Key → JSON value: concurrency, retention, notifications (§11 Settings). */
+export const test_settings = sqliteTable('test_settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull()
+});
+
+export type TestProject = typeof test_projects.$inferSelect;
+export type TestRun = typeof test_runs.$inferSelect;
+export type TestSuiteRun = typeof test_suite_runs.$inferSelect;
+export type TestFailure = typeof test_failures.$inferSelect;
+
 export type App = typeof apps.$inferSelect;
 export type NewApp = typeof apps.$inferInsert;
 export type AppGrant = typeof app_grants.$inferSelect;

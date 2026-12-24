@@ -1,7 +1,7 @@
 <script lang="ts">
   import '../app.css';
   import { ModeWatcher, mode, setMode } from 'mode-watcher';
-  import { Sun, Moon, Activity, ListPlus, Settings, Search, Bookmark, HelpCircle, LogOut, Cpu } from 'lucide-svelte';
+  import { Sun, Moon, Activity, ListPlus, Settings, Search, Bookmark, HelpCircle, LogOut, Cpu, FlaskConical } from 'lucide-svelte';
   import { page } from '$app/state';
   import CommandPalette from '$lib/components/CommandPalette.svelte';
   import Toaster from '$lib/components/Toaster.svelte';
@@ -58,6 +58,7 @@
     <nav class="b-nav">
       <a class="b-navbtn" href="/"><Activity size={14} /> Dashboard</a>
       <a class="b-navbtn" href="/monitor"><Cpu size={14} /> Monitor</a>
+      <a class="b-navbtn" href="/tests"><FlaskConical size={14} /> Tests</a>
       <a class="b-navbtn" href="/snapshots"><Bookmark size={14} /> Snapshots</a>
       <a class="b-navbtn" href="/import"><ListPlus size={14} /> Import</a>
       <a class="b-navbtn" href="/settings"><Settings size={14} /> Settings</a>
