@@ -1,4 +1,5 @@
 import { sveltekit } from '@sveltejs/kit/vite';
+import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 
 // Allow Berth to be reached from custom hostnames (LAN, reverse proxies, etc).
@@ -14,7 +15,12 @@ const extraHosts = (process.env.BERTH_CONTROL_ALLOWED_HOSTS ?? '')
   .filter(Boolean);
 
 export default defineConfig({
-  plugins: [sveltekit()],
+  // Tailwind 4 generates the utilities @berth/ui's components are written in
+  // (app.css imports @berth/ui/styles.css). Without this plugin that import
+  // only inlines Tailwind's preflight and theme: no utility is generated, and
+  // every @berth/ui component renders unstyled (measured: no `.h-8{` rule in
+  // the built CSS, Buttons drawn as plain text, Switch invisible).
+  plugins: [tailwindcss(), sveltekit()],
   server: {
     port: Number(process.env.BERTH_CONTROL_PORT ?? 5202),
     strictPort: true,

@@ -12,6 +12,7 @@ import { startHostMonitor, stopHostMonitor } from '$lib/server/monitor/collector
 import { listHostRewriteProxies, stopHostRewriteProxy } from '$lib/server/host-rewrite-proxy.js';
 import { acquireSingletonLock, releaseSingletonLock, LOCK_PATH } from '$lib/server/singleton.js';
 import { startSelfLimit } from '$lib/server/self-limit.js';
+import { startTestOps } from '$lib/server/test-ops/index.js';
 
 // Singleton-instance guard — run BEFORE any other boot work.
 //
@@ -159,6 +160,8 @@ function bootOnce() {
   void startHostMonitor();
   // berth-control bounds itself too — see self-limit.ts.
   startSelfLimit();
+  // Test Ops: tests run here, outside coding agents (docs/test-ops-spec.md).
+  startTestOps();
   console.log(`[berth] ready on http://127.0.0.1:5202`);
 }
 

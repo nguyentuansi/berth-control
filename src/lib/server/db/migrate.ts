@@ -192,6 +192,118 @@ export function ensureSchema() {
       private_key TEXT NOT NULL,
       created_at INTEGER NOT NULL
     );
+
+    -- Test Ops (docs/test-ops-spec.md §7). tools/test-worker.mjs uses these
+    -- tables too, with plain SQL.
+    CREATE TABLE IF NOT EXISTS test_projects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      realpath TEXT NOT NULL UNIQUE,
+      remote TEXT,
+      name TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'discovered',
+      prev_state TEXT,
+      sources TEXT,
+      is_git INTEGER NOT NULL DEFAULT 1,
+      trigger_git INTEGER NOT NULL DEFAULT 0,
+      git_head TEXT,
+      config_source TEXT,
+      config_json TEXT,
+      proposal_json TEXT,
+      proposal_notes TEXT,
+      confirmed_hash TEXT,
+      confirmed_json TEXT,
+      confirmed_by TEXT,
+      confirmed_at INTEGER,
+      last_activity_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS test_suites (
+      project_id INTEGER NOT NULL REFERENCES test_projects(id) ON DELETE CASCADE,
+      suite_id TEXT NOT NULL,
+      cmd_hash TEXT,
+      last_status TEXT,
+      last_run_at INTEGER,
+      median_ms INTEGER,
+      impact_json TEXT,
+      impact_files INTEGER,
+      impact_cmd_hash TEXT,
+      impact_sha TEXT,
+      impact_built_at INTEGER,
+      impact_note TEXT,
+      PRIMARY KEY (project_id, suite_id)
+    );
+    CREATE TABLE IF NOT EXISTS test_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES test_projects(id) ON DELETE CASCADE,
+      ref_spec TEXT NOT NULL,
+      ref_label TEXT NOT NULL,
+      head_sha TEXT,
+      base_sha TEXT,
+      snapshot_sha TEXT,
+      reason TEXT NOT NULL,
+      priority INTEGER NOT NULL DEFAULT 0,
+      requested_by TEXT,
+      status TEXT NOT NULL DEFAULT 'queued',
+      config_json TEXT,
+      suites_json TEXT,
+      delegate_args TEXT,
+      selection_json TEXT,
+      repo_path TEXT,
+      coverage INTEGER NOT NULL DEFAULT 0,
+      changed_count INTEGER,
+      needs_approval INTEGER NOT NULL DEFAULT 0,
+      approved_by TEXT,
+      approved_at INTEGER,
+      cancel_requested INTEGER NOT NULL DEFAULT 0,
+      worker_pid INTEGER,
+      workspace_path TEXT,
+      note TEXT,
+      exec_id TEXT UNIQUE,
+      summary_text TEXT,
+      bytes_returned_to_agent INTEGER NOT NULL DEFAULT 0,
+      log_bytes INTEGER NOT NULL DEFAULT 0,
+      signature TEXT,
+      notified_at INTEGER,
+      notify_result TEXT,
+      created_at INTEGER NOT NULL,
+      started_at INTEGER,
+      finished_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS test_runs_queue_idx ON test_runs(status, priority, created_at);
+    CREATE INDEX IF NOT EXISTS test_runs_project_idx ON test_runs(project_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS test_suite_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id INTEGER NOT NULL REFERENCES test_runs(id) ON DELETE CASCADE,
+      suite_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      duration_ms INTEGER,
+      passed INTEGER,
+      failed INTEGER,
+      skipped INTEGER,
+      summary_line TEXT,
+      parser TEXT,
+      log_path TEXT,
+      log_bytes INTEGER,
+      attempts INTEGER NOT NULL DEFAULT 1,
+      flaky INTEGER NOT NULL DEFAULT 0,
+      started_at INTEGER,
+      finished_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS test_suite_runs_run_idx ON test_suite_runs(run_id);
+    CREATE TABLE IF NOT EXISTS test_failures (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      suite_run_id INTEGER NOT NULL REFERENCES test_suite_runs(id) ON DELETE CASCADE,
+      name TEXT,
+      file TEXT,
+      line INTEGER,
+      message TEXT
+    );
+    CREATE INDEX IF NOT EXISTS test_failures_suite_idx ON test_failures(suite_run_id);
+    CREATE TABLE IF NOT EXISTS test_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
   `);
 
   // Additive ALTERs for users — these may already exist on upgraded DBs, so
@@ -237,6 +349,27 @@ export function ensureSchema() {
   for (const [col, type] of repoCols) {
     try {
       sqlite.exec(`ALTER TABLE repo_states ADD COLUMN ${col} ${type}`);
+    } catch (e) {
+      if (!String(e).includes('duplicate column name')) throw e;
+    }
+  }
+  // Test Ops columns added after its first release (P4, P5).
+  const testCols: Array<[string, string, string]> = [
+    ['test_projects', 'trigger_git', 'INTEGER NOT NULL DEFAULT 0'],
+    ['test_projects', 'git_head', 'TEXT'],
+    ['test_suites', 'impact_json', 'TEXT'],
+    ['test_suites', 'impact_files', 'INTEGER'],
+    ['test_suites', 'impact_cmd_hash', 'TEXT'],
+    ['test_suites', 'impact_sha', 'TEXT'],
+    ['test_suites', 'impact_built_at', 'INTEGER'],
+    ['test_suites', 'impact_note', 'TEXT'],
+    ['test_runs', 'selection_json', 'TEXT'],
+    ['test_runs', 'repo_path', 'TEXT'],
+    ['test_runs', 'coverage', 'INTEGER NOT NULL DEFAULT 0']
+  ];
+  for (const [table, col, type] of testCols) {
+    try {
+      sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
     } catch (e) {
       if (!String(e).includes('duplicate column name')) throw e;
     }

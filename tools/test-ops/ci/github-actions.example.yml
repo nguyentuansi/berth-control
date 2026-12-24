@@ -1,0 +1,39 @@
+# Test Ops CI bridge (docs/test-ops-spec.md §12, P4): a self-hosted runner on the
+# machine berth-control runs on asks berth-control to test the push, and waits.
+# berth-control matches this job's checkout to the confirmed project by its git
+# remote, runs the suites the push touches IN this checkout (governed, recorded,
+# one notification when red), and writes the summary to the job's page. A job
+# cancelled by a newer push cancels its run. GitHub never runs the code.
+#
+# Needs: the project enabled in berth-control (/tests), bct installed
+# (node tools/test-ops/install.mjs), and the runner running as the same OS user
+# as berth-control (it reads ~/.berth-control/bct-token).
+name: tests
+on:
+  push:
+  workflow_dispatch:
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: [self-hosted]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Install what the suites need here (bun install, npm ci, …): the run
+      # happens in this checkout as it is.
+      - name: Test (berth-control)
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            sel=(--range "$BEFORE..$GITHUB_SHA")
+          else
+            sel=(--base origin/main)
+          fi
+          # A project whose own runner needs a value per job (its delegate's
+          # "ciArgs": "--release {release}") gets it with --var release=<id>.
+          "$HOME/.local/bin/bct" run "${sel[@]}" --reason ci --max-wait 3300
