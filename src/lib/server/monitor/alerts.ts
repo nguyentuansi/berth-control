@@ -69,8 +69,12 @@ export const METRIC_DEFINITIONS: Array<{
     unit: '%',
     defaultWarn: 90,
     extract: (s) => {
-      if (s.disk_total_gb == null || s.disk_used_gb == null || s.disk_total_gb <= 0) return null;
-      return (s.disk_used_gb / s.disk_total_gb) * 100;
+      // Same formula as the Disk card and `df`: used / (used + available).
+      // Dividing by the total would count space reserved for root as free, so
+      // the alert would fire well after the card had passed the threshold.
+      if (s.disk_used_gb == null || s.disk_avail_gb == null) return null;
+      const usable = s.disk_used_gb + s.disk_avail_gb;
+      return usable > 0 ? (s.disk_used_gb / usable) * 100 : null;
     }
   },
   {

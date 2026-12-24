@@ -11,6 +11,6 @@ import { topProcessesByCpu } from '$lib/server/monitor/processes.js';
 export const GET: RequestHandler = async ({ url, locals }) => {
   requireUser(locals);
   const limit = Math.min(100, Math.max(5, Number(url.searchParams.get('limit') ?? 25)));
-  const procs = topProcessesByCpu(limit);
+  const procs = await topProcessesByCpu(limit);
   return json({ count: procs.length, processes: procs });
 };

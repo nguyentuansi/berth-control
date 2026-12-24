@@ -1,5 +1,5 @@
 import { hostname, networkInterfaces, release, type, totalmem, arch, cpus, uptime } from 'node:os';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { execSync } from 'node:child_process';
 
 // Static-ish system info exposed to the dashboard's "System" card.
@@ -15,8 +15,10 @@ export interface SystemInfo {
   kernel: string; // os.release()
   /** Total RAM in MB. Static once boot completes. */
   total_ram_mb: number;
-  /** Logical CPU count. */
+  /** Logical CPU count (hardware threads). */
   cpu_count: number;
+  /** Physical core count, or null if the platform doesn't say. */
+  core_count: number | null;
   /** Process uptime since berth-control started, in seconds. */
   process_uptime_secs: number;
   /** Machine uptime since boot, in seconds. */
@@ -37,10 +39,38 @@ export function readSystemInfo(): SystemInfo {
     kernel: release(),
     total_ram_mb: totalmem() / 1_048_576,
     cpu_count: cpus().length,
+    core_count: physicalCoreCount(),
     process_uptime_secs: process.uptime(),
     system_uptime_secs: uptime(),
     primary_ipv4: ipv4
   };
+}
+
+let cachedCoreCount: number | null | undefined;
+
+/** Physical cores, as opposed to the hardware threads node:os counts. Cached:
+ *  it can't change while the machine is up. */
+function physicalCoreCount(): number | null {
+  if (cachedCoreCount !== undefined) return cachedCoreCount;
+  cachedCoreCount = null;
+  try {
+    if (process.platform === 'linux') {
+      // Threads of one core all list the same siblings.
+      const base = '/sys/devices/system/cpu';
+      const cores = new Set<string>();
+      for (const d of readdirSync(base)) {
+        const p = `${base}/${d}/topology/thread_siblings_list`;
+        if (/^cpu\d+$/.test(d) && existsSync(p)) cores.add(readFileSync(p, 'utf8').trim());
+      }
+      if (cores.size > 0) cachedCoreCount = cores.size;
+    } else if (process.platform === 'darwin') {
+      const n = Number(execSync('sysctl -n hw.physicalcpu', { encoding: 'utf8', timeout: 800 }));
+      if (Number.isFinite(n) && n > 0) cachedCoreCount = n;
+    }
+  } catch {
+    /* leave null */
+  }
+  return cachedCoreCount;
 }
 
 function pickPrimaryIPv4(): string | null {
