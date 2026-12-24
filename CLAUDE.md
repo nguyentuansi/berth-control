@@ -31,7 +31,7 @@ Port 5202 is berth-control's default; demo mode uses 5203. Both are claimed in y
 3. `reattachOnBoot()` — scans `runs` rows with `stopped_at IS NULL`, checks `pidAlive`, and re-claims the in-memory `Map` in `supervisor.ts`. Survives Vite HMR because PIDs are persisted. An open run that started before the machine booted (`os.uptime()`) died with the machine: it is closed ("stopped when the machine restarted") without trusting its pid, which after a reboot may be another process's.
    Then `recoverAfterBoot()` runs in the background, one step at a time:
    - It releases the dead runs' tailnet mappings.
-   - It repairs the live apps' Host-rewrite proxies (`reattachProxiesOnBoot`).
+   - It repairs the live apps' Host-rewrite proxies (`reattachProxiesOnBoot`). Only mappings whose target is a proxy's ephemeral port (32768 and up) are touched: one that points straight at an app may just be waiting for it.
    - It starts again every app the machine's restart stopped. If the app's port was published before the boot, it publishes the tailnet address again.
 
    The exception is a run its governor ended (idle stop, gave up), which stays stopped. Why: on 2026-11-23 a macOS update restarted the machine at midnight, and every app stayed down for 39 hours until someone noticed. The steps are not run side by side because `tailscale serve` refuses a change while another is in flight. While berth-control is shutting down, a child's exit is not recorded (`noteShutdown`), so a machine shutdown leaves the runs open for the next boot.
